@@ -521,7 +521,13 @@ class DSparkAttention(MqaAttentionBase):
         return False
 
     @staticmethod
+    def accepts_deepgemm_mxfp8_input():
+        # The draft attention keeps its own FP8/SWA quantization contract.
+        return False
+
+    @staticmethod
     def accepts_ppu_mhc_token_fp8_input():
+        # Draft attention retains its own quantization contract.
         return False
 
 
@@ -769,7 +775,14 @@ class DSparkV4StageMixin:
             prefix=prefix,
             is_nextn=True,
             boundary_pre_from_prev=config.hc_pre_from_prev_sublayer,
-            boundary_mhc_fusions=False,
+            # The draft stages carry the target's shifted mHC seam, so on SAIL
+            # their internal boundaries may fuse exactly like the main layers.
+            # Off SAIL, or for non-shifted V4 drafts, this fused seam is
+            # unvalidated, so keep it disabled and preserve the original
+            # no-fusion behavior.
+            boundary_mhc_fusions=get_platform().is_sail
+            and config.hc_pre_from_prev_sublayer
+            and config.hc_mult == 4,
             draft_redundant_experts=draft_redundant_experts,
             alt_streams=alt_streams,
             hc_stats_stream=hc_stats_stream,
@@ -846,7 +859,8 @@ class DSparkV4CudaStage(DSparkV4StageMixin, DeepseekV4CudaDecoderLayer):
             None,
             forward_batch,
             None,
-            allow_cross_layer_fusion=False,
+            allow_cross_layer_fusion=get_platform().is_sail
+            and self.hc_pre_from_prev_sublayer,
         )
 
 
