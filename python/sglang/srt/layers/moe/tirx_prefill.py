@@ -5,8 +5,8 @@ from importlib import import_module
 
 # The task descriptor carries a 16-bit within-expert row offset. A physical
 # expert receives at most one row per source token after duplicate resolution.
-# EP8 x 4096 also bounds all-gather scratch for single-node runs.
-CHUNK_ROWS = 4096
+# EP8 x 6144 also bounds all-gather scratch for single-node runs.
+CHUNK_ROWS = 6144
 MAX_STEP_ROWS = 65536
 
 
