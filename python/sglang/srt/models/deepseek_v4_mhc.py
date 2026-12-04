@@ -493,7 +493,6 @@ def _mix_stats_impl(
     hopper_fused_stats = get_platform().is_sm90 and (
         x.shape[0] == 1 or (bf16_parts is not None and 32 <= x.shape[0] <= 65536)
     )
-    # gfx950 uses the fused Triton port at every row count (MI350X).
     ppu_small_stats = (
         envs.SGLANG_EXPERIMENT_PPU_DSV41_MHC_FUSED_STATS_SMALL.get()
         and get_platform().is_sail
@@ -506,9 +505,23 @@ def _mix_stats_impl(
         and not cfg.cp_prefill
         and not is_batch_invariant_mode_enabled()
     )
+    # SAIL SM89 runs the fused split-K/Sinkhorn reduction at every row count; the
+    # separate reduce kernel leaves only 16 CTAs busy (CU under 2%). Batch-invariant
+    # mode keeps the explicit split path so the rounding order is unchanged.
+    # The fused reduction tiles with ``tl.arange(0, HC)``, which needs a
+    # power-of-two extent, so only the validated ``hc_mult == 4`` shapes take it;
+    # other multiples keep the split Sinkhorn path.
+    sail_fused_stats = (
+        get_platform().is_sail
+        and get_platform().device_sm >= 89
+        and cfg.mult == 4
+        and not is_batch_invariant_mode_enabled()
+    )
+    # gfx950 uses the fused Triton port at every row count (MI350X).
     use_fused_stats = (
-        ppu_small_stats
-        or _is_gfx95_supported
+        _is_gfx95_supported
+        or sail_fused_stats
+        or ppu_small_stats
         or (
             torch.version.cuda is not None
             and (get_platform().is_blackwell or hopper_fused_stats)
