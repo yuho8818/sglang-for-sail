@@ -520,6 +520,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     can_run_decode_cuda_graph: bool = False
     # Draft-only companion to the generic DP decode graph vote.
     can_run_dp_draft_cuda_graph: bool = False
+    tirx_prefill_rows: int = 0
     can_run_dp_prefill_cuda_graph: bool = False
     dp_prefill_cuda_graph_max_prefix_len: int = 0
     global_forward_mode: Optional[ForwardMode] = None
@@ -919,6 +920,11 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             ).to(device, non_blocking=True)
         self.can_run_decode_cuda_graph = batch.can_run_decode_cuda_graph
         self.can_run_dp_draft_cuda_graph = batch.can_run_dp_draft_cuda_graph
+        self.tirx_prefill_rows = (
+            batch.tirx_prefill_rows
+            if not is_draft_worker and batch.forward_mode == ForwardMode.EXTEND
+            else 0
+        )
 
     @classmethod
     def init_new(
