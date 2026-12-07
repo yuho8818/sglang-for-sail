@@ -2,6 +2,7 @@
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -40,6 +41,65 @@ class TestPPUOutputProjection(CustomTestCase):
                 weight=self.b.t(), weight_scale=self.sb, input_scale=None, bias=None
             ),
         )
+
+    @torch.inference_mode()
+    def test_deepgemm_wv_o_guards_and_graph_replay(self):
+        import deep_gemm
+
+        if fused.get_platform().device_sm != 89:
+            self.skipTest("requires M890")
+        attn = self.make_attn()
+        m = 8
+        raw = torch.randn((m * 8, 4096), device="cuda", dtype=torch.bfloat16)
+        x, sx = sglang_per_token_quant_fp8(raw)
+        x, sx = x.view(m, 8, 4096), sx.view(m, 8)
+        sa = self.sa.unsqueeze(-1)
+        with patch.object(deep_gemm, "experimental", None, create=True):
+            self.assertIsNone(fused.try_deepgemm_project(attn, x, sx, self.a, sa))
+        api = getattr(getattr(deep_gemm, "experimental", None), "v41f_wv_o_proj", None)
+        if api is None:
+            self.skipTest("requires DeepGEMM's experimental Wv/O operator")
+        attn.attn_tp_size = 2
+        self.assertIsNone(fused.try_deepgemm_project(attn, x, sx, self.a, sa))
+        attn.attn_tp_size = 1
+        self.assertIsNone(fused.try_deepgemm_project(attn, x, sx.half(), self.a, sa))
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.stream(stream):
+            warm = fused.try_deepgemm_project(attn, x, sx, self.a, sa)
+            self.assertIsInstance(warm, fused.ProjectedOutput)
+            with torch.cuda.graph(graph, stream=stream):
+                value = fused.try_deepgemm_project(attn, x, sx, self.a, sa)
+        torch.cuda.current_stream().wait_stream(stream)
+        expected = torch.empty_like(value.tensor)
+        mid = torch.empty((m, 8, 1024), device="cuda", dtype=torch.bfloat16)
+        for factor in (1.0, 0.5, 4.0):
+            sx.mul_(factor)
+            graph.replay()
+            eager = fused.try_deepgemm_project(attn, x, sx, self.a, sa).tensor
+            self.assertTrue(
+                torch.equal(value.tensor.view(torch.uint8), eager.view(torch.uint8))
+            )
+            deep_gemm.fp8_einsum(
+                "bhr,hdr->bhd",
+                (x, sx.unsqueeze(-1)),
+                (self.a, sa),
+                mid,
+                recipe=(1, 1, 4096),
+            )
+            # The experimental API defines amax/448 and an FP32 reciprocal.
+            # The production per-token quantizer has a different rounding path.
+            values = mid.flatten(1).float()
+            sf = (values.abs().amax(dim=1, keepdim=True).cpu().double() / 448).float()
+            inverse = torch.where(sf != 0, sf.double().reciprocal().float(), 0)
+            q = (values * inverse.to(values.device)).clamp(-448, 448).to(x.dtype)
+            deep_gemm.fp8_gemm_nt(
+                (q, sf.to(q.device)), (self.b, self.sb), expected, recipe=(1, 1, 8192)
+            )
+            rel_l2 = (value.tensor.float() - expected.float()).norm()
+            rel_l2 /= expected.float().norm().clamp_min(1e-12)
+            self.assertLess(rel_l2.item(), 0.005)
 
     @torch.inference_mode()
     def test_changing_inputs_graph_replay_and_weight_reuse(self):

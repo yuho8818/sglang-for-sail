@@ -1852,18 +1852,26 @@ class MQALayer(MqaAttentionBase):
         o_fp8, o_s = data[:, :groups], scale[:, :groups]
         if (
             _is_sail
-            and envs.SGLANG_OPT_PPU_DSV41_FUSED_OUTPUT_PROJECTION.get()
             and out is None
             and (
                 forward_batch.forward_mode.is_decode()
                 or forward_batch.forward_mode.is_target_verify()
             )
         ):
-            from sglang.srt.layers.ppu_dsv41_output_projection import try_project
+            if envs.SGLANG_OPT_PPU_DSV41_DEEPGEMM_WV_O.get():
+                from sglang.srt.layers.ppu_dsv41_output_projection import (
+                    try_deepgemm_project,
+                )
 
-            fused = try_project(self, o_fp8, o_s, *self.mega_wo_a)
-            if fused is not None:
-                return fused
+                fused = try_deepgemm_project(self, o_fp8, o_s, *self.mega_wo_a)
+                if fused is not None:
+                    return fused
+            if envs.SGLANG_OPT_PPU_DSV41_FUSED_OUTPUT_PROJECTION.get():
+                from sglang.srt.layers.ppu_dsv41_output_projection import try_project
+
+                fused = try_project(self, o_fp8, o_s, *self.mega_wo_a)
+                if fused is not None:
+                    return fused
         if out is None and allow_mxfp8_output and self._mega_mxfp8_output(rows):
             out = mhc.empty_deepgemm_mxfp8_pair(
                 rows,
@@ -3614,7 +3622,10 @@ class MQALayer(MqaAttentionBase):
     def _project_wo_b(self, o, defer_all_reduce: bool = False):
         from sglang.srt.layers.moe.utils import should_skip_mlp_all_reduce
 
-        if envs.SGLANG_OPT_PPU_DSV41_FUSED_OUTPUT_PROJECTION.get():
+        if _is_sail and (
+            envs.SGLANG_OPT_PPU_DSV41_FUSED_OUTPUT_PROJECTION.get()
+            or envs.SGLANG_OPT_PPU_DSV41_DEEPGEMM_WV_O.get()
+        ):
             from sglang.srt.layers.ppu_dsv41_output_projection import ProjectedOutput
 
             if isinstance(o, ProjectedOutput):

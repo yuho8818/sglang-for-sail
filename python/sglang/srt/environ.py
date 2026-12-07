@@ -2258,6 +2258,7 @@ class Envs:
     SGLANG_OPT_DSV41_MEGA_MHC_DECODE = EnvBool(_default_sail)
     SGLANG_OPT_PPU_DSV41_BF16_LM_HEAD = EnvBool(False)
     SGLANG_OPT_PPU_DSV41_FUSED_OUTPUT_PROJECTION = EnvBool(False)
+    SGLANG_OPT_PPU_DSV41_DEEPGEMM_WV_O = EnvBool(False)
     SGLANG_EXPERIMENT_PPU_DSV41_MHC_FUSED_STATS_SMALL = EnvBool(False)
     # Emit per-token FP8 (E4M3 + FP32 row scale) alongside BF16 from MegaMHC on SAIL SM89+.
     SGLANG_OPT_DSV41_MEGA_MHC_TOKEN_FP8 = EnvBool(_default_sail)
