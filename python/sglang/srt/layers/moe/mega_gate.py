@@ -250,8 +250,9 @@ def _gate_row_masks(
         id(bound) if bound is not None else None,
         id(image_input_ids) if image_input_ids is not None else None,
         require_valid,
-        # A mask prepared during eager warmup must be rebuilt inside the graph.
-        require_valid and torch.cuda.is_current_stream_capturing(),
+        # A graph captured inside a forward (decoder replay tail) builds its own
+        # masks; ones from its eager warm-up runs would not be rebuilt on replay.
+        isinstance(cache, dict) and torch.cuda.is_current_stream_capturing(),
     )
     if isinstance(cache, dict):
         hit = cache.get(key)
