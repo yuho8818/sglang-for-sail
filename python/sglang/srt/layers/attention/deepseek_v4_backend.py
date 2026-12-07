@@ -4959,6 +4959,22 @@ class DeepseekV4AttnBackend(
             )
             self.forward_metadata.sparse_prefill_cache = cache
 
+        swa_layout = token_to_kv_pool.get_swa_key_layout()
+        extra_layout = (
+            token_to_kv_pool.get_extra_key_layout(layer_id) if compress_ratio else None
+        )
+        parallel = get_parallel()
+        native_e4m3_gather = (
+            _is_sail
+            and cos_sin_cache is not None
+            and getattr(self, "native_fp8", False)
+            and parallel.attn_dp_size == parallel.moe_ep_size == 8
+            and parallel.attn_tp_size == parallel.attn_cp_size == 1
+            and swa_layout is KVLayout.UNIFORM_FP8
+            and (extra_layout is None or extra_layout is KVLayout.UNIFORM_FP8)
+        )
+        workspace_dtype = torch.float8_e4m3fn if native_e4m3_gather else torch.bfloat16
+
         # Resolve the workspace + indices for this ratio, then dequant
         # SWA + compressed regions directly into the workspace (no torch.cat).
         compressed_slice = None
@@ -4966,7 +4982,9 @@ class DeepseekV4AttnBackend(
         extra_page_size = None
         flat_token_ids = None
         if compress_ratio == 0:
-            workspace = self.sparse_prefill_kv_buffer.get(cache.swa_token_ids.shape[0])
+            workspace = self.sparse_prefill_kv_buffer.get(
+                cache.swa_token_ids.shape[0], dtype=workspace_dtype
+            )
             combined_indices = cache.c0_combined_indices
             combined_lens = cache.c0_combined_lens
             swa_slice = workspace
@@ -4996,6 +5014,7 @@ class DeepseekV4AttnBackend(
                             flat_token_ids.data_ptr(),
                             n_compressed,
                         ),
+                        dtype=workspace_dtype,
                     )
                 )
                 if not compressed_filled:

@@ -79,8 +79,8 @@ def dequantize_k_cache_paged_dsv4(
         page_table_1_flattened: (num_tokens,) int — token IDs into the cache.
         page_size: number of tokens per page.
         out: optional (num_tokens, 1, DIM_NOPE + DIM_ROPE) bf16 destination.
-            May be a slice of a larger workspace; the kernel uses out.stride(0)
-            so contiguous-along-dim-0 slices work.
+            Uniform FP8 also accepts an E4M3 destination. The output can be
+            a slice of a larger workspace, using out.stride(0).
         layout: the cache's :class:`KVLayout`.
 
     Returns:
@@ -95,9 +95,15 @@ def dequantize_k_cache_paged_dsv4(
             out = torch.empty(
                 (num_tokens, 1, 512), dtype=torch.bfloat16, device=quant_k_cache.device
             )
-        assert out.shape == (num_tokens, 1, 512) and out.dtype == torch.bfloat16
+        assert out.shape == (num_tokens, 1, 512)
+        assert out.dtype in (torch.bfloat16, torch.float8_e4m3fn)
         if num_tokens:
-            _gather_uniform_fp8[(num_tokens,)](
+            gather = (
+                _gather_uniform_fp8_to_e4m3
+                if out.dtype == torch.float8_e4m3fn
+                else _gather_uniform_fp8
+            )
+            gather[(num_tokens,)](
                 quant_k_cache.view(torch.float8_e4m3fn),
                 page_table_1_flattened,
                 out,
@@ -405,6 +411,17 @@ def _gather_uniform_fp8(CACHE, IDS, OUT, STRIDE: tl.constexpr):
     columns = tl.arange(0, 512)
     value = tl.load(CACHE + index * 512 + columns)
     tl.store(OUT + row * STRIDE + columns, value.to(tl.bfloat16))
+
+
+@triton.jit
+def _gather_uniform_fp8_to_e4m3(CACHE, IDS, OUT, STRIDE: tl.constexpr):
+    row = tl.program_id(0)
+    index = tl.load(IDS + row).to(tl.int64)
+    columns = tl.arange(0, 512)
+    value = tl.load(CACHE + index * 512 + columns)
+    # Preserve the old BF16 round-trip without materializing a BF16 workspace.
+    rounded = value.to(tl.bfloat16).to(OUT.dtype.element_ty)
+    tl.store(OUT + row * STRIDE + columns, rounded)
 
 
 @triton.jit
