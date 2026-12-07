@@ -16,7 +16,8 @@ from sglang.srt.layers.dp_attention import (
     require_mlp_tp_gather,
     world_dp_gather_enabled,
 )
-from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+from sglang.srt.layers.moe.tirx_prefill import uniform_extend_rows
+from sglang.srt.layers.moe.utils import get_moe_a2a_backend, is_tbo_enabled
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler_components.metrics_reporter import (
     _decode_total_seq_lens,
@@ -367,6 +368,16 @@ def _update_gather_batch(
     # Check forward mode for cuda graph
     batch.can_run_decode_cuda_graph = mlp_sync_info.can_run_decode_cuda_graph
     batch.can_run_dp_draft_cuda_graph = mlp_sync_info.can_run_draft_cuda_graph
+    batch.tirx_prefill_rows = 0
+    if (
+        envs.SGLANG_EXPERIMENT_PPU_TIRX_PREFILL_W4A4.get()
+        and not skip_global_metadata
+        and not is_tbo_enabled()
+        and check_cuda_graph_backend(Phase.PREFILL, Backend.DISABLED)
+    ):
+        batch.tirx_prefill_rows = uniform_extend_rows(
+            mlp_sync_info.tp0_info_cpu, ForwardMode.EXTEND.value
+        )
     batch.can_run_dp_prefill_cuda_graph = mlp_sync_info.can_run_prefill_cuda_graph
     batch.dp_prefill_cuda_graph_max_prefix_len = (
         mlp_sync_info.prefill_cuda_graph_max_prefix_len

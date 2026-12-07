@@ -37,6 +37,7 @@ from sglang.srt.layers.moe.mega_moe_sm90 import (
     run_sm90_mega_routed,
 )
 from sglang.srt.layers.moe.mega_moe_tirx import TirxRoutedWorkspace
+from sglang.srt.layers.moe.tirx_prefill import PrefillWorkspace
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.models.deepseek_common.utils import _device_sm
@@ -469,6 +470,16 @@ def allocate_mega_moe_buffers(model: torch.nn.Module) -> None:
         if isinstance(module, DeepseekV2MoE) and is_mega_moe_experts_ready(
             module.experts
         ):
+            if _is_sail and _device_sm == 89 and envs.SGLANG_EXPERIMENT_PPU_TIRX_PREFILL_W4A4.get():
+                from .tirx_prefill import configure_layer, supported_model
+
+                parallel = get_parallel()
+                if ("890P" in torch.cuda.get_device_name().upper()
+                        and supported_model(module, parallel, _mega_moe_mma_type(module.experts))):
+                    prefill_buf = configure_layer(model, module, parallel)
+                    if prefill_buf is not None:
+                        module._tirx_prefill_workspace = prefill_buf
+                        buffers[id(prefill_buf)] = prefill_buf
             buf = _mega_moe_buffer(module)
             buffers[id(buf)] = buf
     if buffers:
@@ -555,7 +566,23 @@ def _run_mega_routed(
     eplb_load_row: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     hidden_size = moe.config.hidden_size
-    buf = _mega_moe_buffer(moe)
+    plan_rows = getattr(forward_batch, "tirx_prefill_rows", 0)
+    prefill_ws = getattr(moe, "_tirx_prefill_workspace", None)
+    if prefill_ws is not None and plan_rows and not get_is_capture_mode():
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        if forward_batch.forward_mode == ForwardMode.EXTEND:
+            if plan_rows != num_tokens:
+                raise RuntimeError(f"TIRx DP EXTEND agreed on {plan_rows} rows but model received {num_tokens}")
+            buf = prefill_ws
+        else:
+            buf = _mega_moe_buffer(moe)
+    else:
+        buf = _mega_moe_buffer(moe)
+        if plan_rows and hasattr(moe, "_tirx_native_tail_rows_seen") and not get_is_capture_mode():
+            from .tirx_prefill import report_native_tail
+
+            report_native_tail(moe, plan_rows, num_tokens, get_parallel().moe_ep_rank)
 
     routing = None
     if should_use_mega_gate(moe, hidden_states, forward_batch):
@@ -733,7 +760,7 @@ def run_mega_routed_experts(
         if not jit_pre_dispatch:
             topk_weights_in = topk_weights_in * routed_scaling_factor
 
-    if isinstance(buf, TirxRoutedWorkspace):
+    if isinstance(buf, (TirxRoutedWorkspace, PrefillWorkspace)):
         if (
             routing_in_buffer
             or activation_alpha is not None
