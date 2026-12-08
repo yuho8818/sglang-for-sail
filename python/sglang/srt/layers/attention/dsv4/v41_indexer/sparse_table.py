@@ -15,6 +15,7 @@ import triton.language as tl
 from sglang.kernels.ops.attention import deep_select
 from sglang.kernels.ops.attention.dsv4.candidate_blocks import (
     amax_topk_blocks,
+    candidate_blocks_presorted,
     candidate_row_lens,
 )
 from sglang.kernels.ops.attention.dsv4.candidate_table import (
@@ -528,9 +529,13 @@ class SparseTableBackend:
                     metadata.compressed_page_size,
                 )
         with torch.cuda.stream(self.alt_stream):
+            presorted = False
             if not use_block_scores:
                 nblocks, row_valid_lens = candidate_row_lens(seq_lens, self.topk_blocks)
-                blocks = amax_topk_blocks(logits, seq_lens, nblocks, self.topk_blocks)
+                presorted = candidate_blocks_presorted(logits)
+                blocks = amax_topk_blocks(
+                    logits, seq_lens, nblocks, self.topk_blocks, presorted=presorted
+                )
             phys_blocks = published_physical
             if phys_blocks is None:
                 phys_blocks = sort_candidate_blocks(
@@ -538,6 +543,7 @@ class SparseTableBackend:
                     seq_lens,
                     metadata.page_table,
                     metadata.compressed_page_size,
+                    pre_sorted=presorted,
                 )
             if (
                 published_physical is not None
@@ -625,13 +631,21 @@ class SparseTableBackend:
             nblocks, row_valid_lens = candidate_row_lens(
                 chunk_seq_lens, self.topk_blocks
             )
-            blocks = amax_topk_blocks(logits, chunk_seq_lens, nblocks, self.topk_blocks)
+            presorted = candidate_blocks_presorted(logits)
+            blocks = amax_topk_blocks(
+                logits,
+                chunk_seq_lens,
+                nblocks,
+                self.topk_blocks,
+                presorted=presorted,
+            )
             del logits  # last use; release it before scoring the next chunk
             phys_blocks = sort_candidate_blocks(
                 blocks,
                 chunk_seq_lens,
                 metadata.page_table[rows],
                 metadata.compressed_page_size,
+                pre_sorted=presorted,
             )
             block_chunks.append(blocks)
             phys_block_chunks.append(phys_blocks)
