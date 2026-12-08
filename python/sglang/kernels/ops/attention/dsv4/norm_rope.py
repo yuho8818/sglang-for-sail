@@ -244,6 +244,7 @@ def fused_q_norm_rope(
             and q_output.data_ptr() % 8 == 0
             and q_input.is_cuda
             and is_sail_runtime()
+            and envs.SGLANG_OPT_PPU_DSPARK_Q_ROPE_FP8.get()
             and torch.cuda.get_device_capability(q_input.device) == (8, 9)
         ):
             module = _jit_main_q_norm_rope_module(
