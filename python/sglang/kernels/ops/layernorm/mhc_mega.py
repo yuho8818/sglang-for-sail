@@ -323,9 +323,14 @@ def try_mhc_mega_boundary(
             return None
     if (y_fp4 is None) != (y_fp4_sf is None):
         return None
+    packed_fp4_scale = (
+        y_fp4_sf is not None
+        and y_fp4_sf.dtype == torch.uint16
+        and y_fp4_sf.shape == (rows, hidden // 64)
+    )
     if y_fp4 is not None and (
         not supports_routed_mxfp4_fusion()
-        or y_fp8 is not None
+        or (y_fp8 is not None and (y_token_sf is None or not packed_fp4_scale))
         or moe_input is not None
         or (rows, hidden, sinkhorn_iters) != (rows, 5120, 20)
         or y_fp4.shape != (rows, hidden // 2)
@@ -333,8 +338,12 @@ def try_mhc_mega_boundary(
         or y_fp4.device != x.device
         or not y_fp4.is_contiguous()
         or y_fp4.data_ptr() % 16 != 0
-        or y_fp4_sf.shape != (rows, hidden // 32)
-        or y_fp4_sf.dtype != torch.uint8
+        or not (
+            packed_fp4_scale
+            or (
+                y_fp4_sf.dtype == torch.uint8 and y_fp4_sf.shape == (rows, hidden // 32)
+            )
+        )
         or y_fp4_sf.device != x.device
         or not y_fp4_sf.is_contiguous()
         or y_fp4_sf.data_ptr() % 16 != 0
