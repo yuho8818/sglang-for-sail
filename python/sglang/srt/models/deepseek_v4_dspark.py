@@ -415,7 +415,7 @@ class DSparkAttention(MqaAttentionBase):
         rd = self.rope_head_dim
         tune_gemms = (
             _is_sail and self.is_dsv41 and self.attn_tp_size == 1
-            and os.environ.get("SGLANG_EXPERIMENT_PPU_DSV41_DRAFT_ATTN_FP8_TILES") == "1"
+            and os.environ.get("SGLANG_EXPERIMENT_PPU_DSV41_DRAFT_ATTN_FP8_TILES", "1") == "1"
             and forward_batch.forward_mode.is_target_verify()
             and get_is_capture_mode() and hidden_states.shape == (192, 5120)
             and pool.uniform_fp8 and envs.SGLANG_SAIL_DEEPGEMM_DENSE.get()
