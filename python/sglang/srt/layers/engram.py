@@ -1976,7 +1976,11 @@ class Engram(nn.Module):
                 return None
             from sglang.kernels.ops.embeddings.engram_wkv_row_cache import EngramWkvRowCache, Kernels
 
-            kernels = Kernels()
+            try:
+                kernels = Kernels()
+            except FileNotFoundError:
+                self._wkv_row_cache_enabled = False
+                return None
             self._wkv_row_cache = EngramWkvRowCache(activation.device, hash_ids.shape[1], kernels)
         if get_is_capture_mode():
             return self._wkv_row_cache.project(hash_ids, activation, weight)[0]
