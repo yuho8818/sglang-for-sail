@@ -295,7 +295,7 @@ class HcNextBoundary(NamedTuple):
     extend: bool = False
     accepts_token_fp8: bool = False
     accepts_shared_token_fp8: bool = False
-    ppu_routed_mxfp4_target: Optional[Callable[[int, torch.device], Any]] = None
+    ppu_routed_mxfp4_target: Optional[Callable[..., Any]] = None
 
 
 def is_local_extend(forward_batch: Optional[ForwardBatch]) -> bool:
@@ -354,7 +354,7 @@ def accepts_shared_token_fp8(layer) -> bool:
     return True
 
 
-def ppu_routed_mxfp4_target_of(layer) -> Optional[Callable[[int, torch.device], Any]]:
+def ppu_routed_mxfp4_target_of(layer) -> Optional[Callable[..., Any]]:
     if not get_platform().is_sail:
         return None
     mlp = getattr(layer, "mlp", None)
@@ -379,7 +379,7 @@ def make_boundary(
     extend: bool = False,
     accepts_token_fp8: bool = False,
     accepts_shared_token_fp8: bool = False,
-    ppu_routed_mxfp4_target: Optional[Callable[[int, torch.device], Any]] = None,
+    ppu_routed_mxfp4_target: Optional[Callable[..., Any]] = None,
 ) -> HcNextBoundary:
     """Can this hyper-connection's norm fold into the previous post, and does its
     sublayer take a pre-quantized input."""
@@ -930,13 +930,19 @@ def _post_fusion(
             and moe_input is None
             and padded_extend_real_tokens(y.shape[0], forward_batch) is None
         ):
-            routed_mxfp4 = next.ppu_routed_mxfp4_target(y.shape[0], y.device)
+            mode = forward_batch.forward_mode
+            routed_mxfp4 = next.ppu_routed_mxfp4_target(
+                y.shape[0],
+                y.device,
+                direct=mode.is_decode() or mode.is_target_verify(),
+            )
             if routed_mxfp4 is not None:
                 _, y_fp4, y_fp4_sf = routed_mxfp4
-        # Current shifted plans accept either the MXFP4 or FP8 output contract.
+        # Native row FP8 can accompany direct packed MXFP4, not the legacy
+        # uncompressed scale handoff through pre-dispatch.
         if (
             y_fp8 is None
-            and y_fp4 is None
+            and (y_fp4_sf is None or y_fp4_sf.dtype == torch.uint16)
             and moe_input is None
             and (next.accepts_token_fp8 or next.accepts_shared_token_fp8)
             and can_use_mega_mhc_token_fp8(forward_batch, y.shape[0])
