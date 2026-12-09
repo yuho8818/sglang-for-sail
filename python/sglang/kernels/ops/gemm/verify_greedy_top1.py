@@ -13,8 +13,12 @@ from sglang.kernels.ops.gemm.verify_greedy_top1_native import (
 from sglang.srt.utils import is_sail
 
 
-ENABLED = os.environ.get("SGLANG_EXPERIMENT_PPU_DSV41_VERIFY_GREEDY_TOP1", "1") == "1" and is_sail()
 ARTIFACT = Path(__file__).with_name("verify-head-top1.hgbin")
+ENABLED = (
+    is_sail()
+    and os.environ.get("SGLANG_EXPERIMENT_PPU_DSV41_VERIFY_GREEDY_TOP1", "1") == "1"
+    and ARTIFACT.is_file()
+)
 STATES = {}
 
 

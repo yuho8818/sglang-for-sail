@@ -78,6 +78,7 @@ from sglang.srt.utils.device import (
     is_hip,
     is_npu,
     is_pin_memory_available,
+    is_sail,
     use_intel_amx_backend,
 )
 
@@ -788,7 +789,10 @@ class LogitsProcessor(nn.Module):
                     last_hidden_states=last_hidden_states_to_store,
                     mm_input_embeds=logits_metadata.mm_input_embeds,
                 )
-            if os.environ.get("SGLANG_EXPERIMENT_PPU_DSV41_VERIFY_GREEDY_TOP1", "1") == "1":
+            if (
+                is_sail()
+                and os.environ.get("SGLANG_EXPERIMENT_PPU_DSV41_VERIFY_GREEDY_TOP1", "1") == "1"
+            ):
                 from sglang.kernels.ops.gemm.verify_greedy_top1 import try_head
 
                 greedy_head = try_head(self, pruned_states, lm_head, logits_metadata, sample_indices)
