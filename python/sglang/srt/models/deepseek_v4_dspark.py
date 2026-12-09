@@ -1465,6 +1465,9 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         self.post_load_weights()
 
     def post_load_weights(self, is_nextn=False, weight_names=None):
+        cache = getattr(self.markov_head, "_draft_w2_cache", None)
+        if cache is not None:
+            cache.reset()
         if self.draft_expert_layout is not None:
             # One immutable map for all draft stages; create it before graph capture.
             dispatch = self.draft_expert_layout.make_dispatch_info(
