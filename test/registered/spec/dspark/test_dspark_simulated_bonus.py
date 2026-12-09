@@ -15,13 +15,15 @@ register_amd_ci(est_time=10, suite="base-b-test-1-gpu-small-amd")
 
 def _info(temps):
     return types.SimpleNamespace(
-        temperatures=torch.tensor(temps, device="cuda"),
+        # SamplingBatchInfo stores one temperature column per request.
+        temperatures=torch.tensor(temps, device="cuda").view(-1, 1),
         need_top_k_sampling=False,
         need_top_p_sampling=False,
     )
 
 
 class TestSimulatedBonus(unittest.TestCase):
+    @patch("sglang.srt.layers.sampling_renorm.renorm_deterministic", lambda: False)
     def test_top_k_uses_host_bound_without_scalar_readback(self):
         device = "cuda"
         bs, rows, vocab = 3, 4, 2048
