@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import time
 from typing import Optional
 
@@ -29,6 +30,7 @@ from sglang.srt.speculative.online_acceptance_estimator import (
     OnlineAcceptanceEstimator,
 )
 from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
+from sglang.srt.utils.device import is_sail
 from sglang.srt.utils import is_xpu
 
 logger = logging.getLogger(__name__)
@@ -61,6 +63,15 @@ class DsparkDraftSampler:
     ):
         self.model = model
         self.markov_head = model.markov_head
+        self._anchor_w2_stream = None
+        if (
+            os.environ.get("SGLANG_EXPERIMENT_PPU_DSV41_DRAFT_ANCHOR_W2_OVERLAP") == "1"
+            and is_sail()
+        ):
+            from sglang.srt.models.deepseek_v4_dspark import DSparkV4MarkovHead
+
+            if type(self.markov_head) is DSparkV4MarkovHead and self.markov_head._is_dsv41:
+                self._anchor_w2_stream = torch.cuda.Stream(device=device)
         self.gamma = int(gamma)
         self.sample_from_anchor = bool(model.sample_from_anchor)
         self.query_token_num = self.gamma if self.sample_from_anchor else self.gamma + 1
@@ -255,7 +266,26 @@ class DsparkDraftSampler:
             )
 
     def _markov_block(self, model_hidden, sample_hidden, anchor, bs: int):
+        first_bias = None
+        stream = self._anchor_w2_stream
+        if (
+            bs == 64
+            and stream is not None
+            and self._markov_walker is None
+            and not self._preselect_topk
+        ):
+            # V4.1 determines the first W2 bias from the anchor alone.
+            current = torch.cuda.current_stream()
+            stream.wait_stream(current)
+            anchor.record_stream(stream)
+            with torch.cuda.stream(stream):
+                first_bias, _ = self.markov_head.step_bias(
+                    anchor, hidden_states=None, state=None
+                )
         base_logits, confidence_features = self.model.compute_base_logits(model_hidden)
+        if first_bias is not None:
+            current.wait_stream(stream)
+            first_bias.record_stream(current)
         base_logits = base_logits.view(bs, self.gamma, -1)
         # bs is the padded graph bucket, a Python int: fixed per captured graph.
         if self._markov_walker is not None and self._markov_walker.supports(bs):
@@ -285,6 +315,7 @@ class DsparkDraftSampler:
             sharded_accept=self.sharded_accept,
             force_topk=self._force_topk,
             preselect_topk=self._preselect_topk,
+            first_bias=first_bias,
             top_ks=None if self.params.top_ks is None else self.params.top_ks[:bs],
             top_ps=None if self.params.top_ps is None else self.params.top_ps[:bs],
             compact_out=None
