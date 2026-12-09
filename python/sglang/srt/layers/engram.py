@@ -1847,6 +1847,8 @@ class Engram(nn.Module):
     ):
         super().__init__()
         self.layer_hash_index = layout.layer_ids.index(layer_id)
+        self._wkv_row_cache_enabled = os.environ.get("SGLANG_EXPERIMENT_PPU_DSV41_ENGRAM_WKV_ROW_CACHE") == "1"
+        self._wkv_row_cache = None
         self.image_token_id = image_token_id
         self.eps = config.rms_norm_eps
         self.clamp_value = 1e-6
@@ -1904,7 +1906,12 @@ class Engram(nn.Module):
                 # Nothing to gate, and the MXFP8 quantize behind wkv rejects an
                 # empty M.
                 return x
-            kv, _ = self.wkv(emb.flatten(-2))
+            activation = emb.flatten(-2)
+            kv = None
+            if self._wkv_row_cache_enabled and self.layer_hash_index == 0:
+                kv = self._cached_verify_wkv(hash_ids, activation, forward_batch)
+            if kv is None:
+                kv, _ = self.wkv(activation)
         else:
             kv = prepared_kv
         if (
@@ -1939,6 +1946,41 @@ class Engram(nn.Module):
             and peer.ready
             and isinstance(self.wkv, _PPUEngramWKV)
         )
+
+    def _cached_verify_wkv(self, hash_ids, activation, forward_batch):
+        from sglang.kernels.jit.utils.common import is_sail_runtime
+        from sglang.srt.layers.quantization import unquant
+        from sglang.srt.model_executor.runner import get_is_capture_mode
+
+        weight = self.wkv.weight
+        if (
+            type(self.embed.peer) is not _PeerShards
+            or not self.embed.peer.ready or self.embed.lookup != EngramLookup.PEER_READ
+            or type(self.wkv) is not _PPUEngramWKV
+            or type(self.wkv.quant_method) is not unquant.UnquantizedLinearMethod
+            or self.wkv.bias is not None
+            or self.image_token_id is not None
+            or weight.shape != (25600, 6144) or weight.dtype != torch.bfloat16
+            or not weight.is_contiguous()
+            or hash_ids.dtype != torch.int64 or hash_ids.stride(1) != 1
+            or activation.shape != (256, 6144) or activation.dtype != torch.bfloat16
+            or not activation.is_contiguous() or not activation.is_cuda
+            or forward_batch is None or not forward_batch.forward_mode.is_target_verify()
+            or forward_batch.ragged_verify_layout is not None
+            or get_parallel().attn_dp_size not in (16, 64) or not is_sail_runtime()
+            or torch.cuda.get_device_properties(activation.device).multi_processor_count != 36
+        ):
+            return None
+        if self._wkv_row_cache is None:
+            if torch.cuda.is_current_stream_capturing():
+                return None
+            from sglang.kernels.ops.embeddings.engram_wkv_row_cache import EngramWkvRowCache, Kernels
+
+            kernels = Kernels()
+            self._wkv_row_cache = EngramWkvRowCache(activation.device, hash_ids.shape[1], kernels)
+        if get_is_capture_mode():
+            return self._wkv_row_cache.project(hash_ids, activation, weight)[0]
+        return None
 
     def embed_rows(
         self,

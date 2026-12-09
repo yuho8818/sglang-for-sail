@@ -6051,6 +6051,10 @@ class DeepseekV4ForCausalLM(
                 self_attn.indexer.compressor.apply_ape_hotfix()
             self_attn.refresh_attn_sink_cache()
             layer.refresh_mhc_norm_weight_cache()
+            engram = getattr(layer, "engram", None)
+            cache = getattr(engram, "_wkv_row_cache", None)
+            if cache is not None:
+                cache.reset()
         layers = self.model.layers
         for i, layer in enumerate(layers):
             if isinstance(layer, DeepseekV4PlatformDecoderLayer):
