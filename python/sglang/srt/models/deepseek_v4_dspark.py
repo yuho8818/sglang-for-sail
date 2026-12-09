@@ -1100,7 +1100,7 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
 
     def _forward_impl(self, input_ids, positions, forward_batch, input_embeds):
         if (
-            os.environ.get("SGLANG_EXPERIMENT_PPU_DSV41_DRAFT_MHC_MATERIALIZE") == "1"
+            os.environ.get("SGLANG_EXPERIMENT_PPU_DSV41_DRAFT_MHC_MATERIALIZE", "1") == "1"
             and _is_cuda and _is_sail and self.hc_pre_from_prev_sublayer
             and self.hc_mult == 4 and self.alt_streams is not None
             and input_ids.numel() == 192 and forward_batch.forward_mode.is_target_verify()
