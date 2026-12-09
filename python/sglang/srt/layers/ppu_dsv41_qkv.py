@@ -1,5 +1,6 @@
 """PPU QKV LoRA projection with a direct uniform-FP8 SWA store."""
 
+import logging
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -7,6 +8,7 @@ from dataclasses import dataclass
 import torch
 
 from sglang.kernels.ops.quantization.fp8_kernel import sglang_per_token_quant_fp8
+from sglang.srt.environ import envs
 from sglang.srt.layers.quantization.fp8_utils import is_per_token_fp8_linear
 from sglang.srt.models.deepseek_v4_mhc import HcTokenFP8Input
 
@@ -14,6 +16,19 @@ from sglang.srt.models.deepseek_v4_mhc import HcTokenFP8Input
 _MAIN_Q = 32768
 _INDEX_Q = 4096
 _LORA = 1280
+logger = logging.getLogger(__name__)
+
+
+def _fused_q8_positions(attn, batch, backend, rows, packet_weights):
+    if (
+        not packet_weights
+        or rows != 256
+        or not envs.SGLANG_EXPERIMENT_PPU_DSV41_FUSED_QKV_Q8.get()
+    ):
+        return None
+    return backend.native_q_projection_positions(
+        batch, attn.layer_id, attn.compress_ratio, rows, fused_qkv=True
+    )
 
 
 @dataclass
@@ -279,7 +294,11 @@ def try_project(attn, x, x_quant, positions, batch, attn_backend, pool):
     if inputs is None:
         inputs = sglang_per_token_quant_fp8(x)
 
-    q = x.new_empty((rows, _MAIN_Q if packet_weights else b[0].shape[0]))
+    q8_positions = _fused_q8_positions(attn, batch, attn_backend, rows, packet_weights)
+    q = x.new_empty(
+        (rows, _MAIN_Q if packet_weights else b[0].shape[0]),
+        dtype=x.dtype if q8_positions is None else torch.float8_e4m3fn,
+    )
     index_q = None
     output_kwargs = {}
     if packet_weights and attn.indexer is not None:
@@ -291,7 +310,7 @@ def try_project(attn, x, x_quant, positions, batch, attn_backend, pool):
         b,
         q_norm,
         kv_norm,
-        _qkv_positions_i32(batch, positions),
+        _qkv_positions_i32(batch, positions) if q8_positions is None else q8_positions,
         cos_sin,
         slots.to(torch.int32),
         q,
@@ -300,6 +319,11 @@ def try_project(attn, x, x_quant, positions, batch, attn_backend, pool):
         skip_slot_zero=True,
         **output_kwargs,
     )
+    if q8_positions is not None and not getattr(
+        attn_backend, "_fused_qkv_q8_logged", False
+    ):
+        logger.info("DSV41_FUSED_QKV_Q8_HIT rows=%d layer=%d", rows, attn.layer_id)
+        attn_backend._fused_qkv_q8_logged = True
     main_q = q
     if not packet_weights and attn.indexer is not None:
         index_q = q[:, _MAIN_Q:]

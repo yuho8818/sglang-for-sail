@@ -182,20 +182,24 @@ class DeepseekV4MegaAttnBackend(DeepseekV4AttnBackend):
         gather_tokens = int(forward_batch.seq_lens_cpu.sum()) // compress_ratio
         return gather_tokens >= max(32768, 192 * num_qo_tokens)
 
-    def native_q_projection_positions(self, batch, layer_id, ratio, rows):
+    def native_q_projection_positions(
+        self, batch, layer_id, ratio, rows, *, fused_qkv=False
+    ):
         # Use the exact int32 position table the consumer uses, including graph
-        # padding. Other shapes keep the BF16 projector and on-chip Q RoPE.
+        # padding. Fused QKV shares this table with the KV store only for
+        # fixed-width Verify, where live positions are prefix_len + block offset.
         if (
             batch is None
             or not batch.forward_mode.is_target_verify()
-            or rows != 1024
-            or not self.native_fp8
+            or rows != (256 if fused_qkv else 1024)
+            or (fused_qkv and batch.ragged_verify_layout is not None)
+            or not getattr(self, "native_fp8", False)
             or self.trtllm_attn
             or self.is_dspark_draft
             or ratio not in (0, 1, 2)
         ):
             return None
-        core = self.forward_metadata.core_attn_metadata
+        core = getattr(self.forward_metadata, "core_attn_metadata", None)
         if not isinstance(core, DSV4AttnMetadata) or core.positions is None:
             return None
         pos = core.positions
