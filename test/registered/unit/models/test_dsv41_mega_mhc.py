@@ -139,6 +139,7 @@ def adapter_namespace():
             float32="fp32",
             float8_e4m3fn="fp8",
             uint8="u8",
+            uint16="u16",
             empty_like=lambda t, dtype=None: Tensor(
                 t.shape, dtype or t.dtype, t.device
             ),
@@ -249,7 +250,9 @@ class TestMegaMHCDispatch(MegaMHCFixture, CustomTestCase):
         with envs.SGLANG_OPT_DSV41_MEGA_MHC_ROUTED_MXFP4.override(True):
             self.ns["supports_routed_mxfp4_fusion"].cache_clear()
             self.assertFalse(self.ns["supports_routed_mxfp4_fusion"]())
-            self.backend.mega_mhc.__doc__ = "mega_mhc(..., y_fp4: Tensor, y_fp4_sf: Tensor)"
+            self.backend.mega_mhc.__doc__ = (
+                "mega_mhc(..., y_fp4: Tensor, y_fp4_sf: Tensor)"
+            )
             self.backend._C.mega_moe_supports_prequant_fp4 = True
             self.ns["supports_routed_mxfp4_fusion"].cache_clear()
             self.assertTrue(self.ns["supports_routed_mxfp4_fusion"]())
@@ -257,7 +260,11 @@ class TestMegaMHCDispatch(MegaMHCFixture, CustomTestCase):
             y_fp4 = Tensor((192, 2560), "u8")
             y_fp4_sf = Tensor((192, 160), "u8")
             res = self.ns["try_mhc_mega_boundary"](
-                *args, 1e-6, 1e-6, 1e-6, 20,
+                *args,
+                1e-6,
+                1e-6,
+                1e-6,
+                20,
                 shared_expert=Tensor((192, 5120)),
                 y_fp4=y_fp4,
                 y_fp4_sf=y_fp4_sf,
@@ -594,7 +601,7 @@ class TestMegaMHCState(MegaMHCFixture, CustomTestCase):
         self.next = self.next._replace(
             hc=self.hc,
             accepts_shared_token_fp8=True,
-            ppu_routed_mxfp4_target=lambda rows, dev: (buf, y_fp4, y_fp4_sf),
+            ppu_routed_mxfp4_target=lambda rows, dev, *, direct: (buf, y_fp4, y_fp4_sf),
         )
         with (
             self.env.override(True),
@@ -616,7 +623,7 @@ class TestMegaMHCState(MegaMHCFixture, CustomTestCase):
             )
             self.assertNotIn("y_fp4", self.backend.mega_mhc.call_args.kwargs)
 
-    def test_shared_fp8_and_routed_mxfp4_reuse_only_on_compatible_verify(self):
+    def test_native_shared_fp8_accompanies_packed_verify_scales(self):
         envs = self.ns["envs"]
         self.backend.mega_mhc.__doc__ = (
             "mega_mhc(y_token_sf: Tensor, y_fp4: Tensor, y_fp4_sf: Tensor)"
@@ -625,11 +632,13 @@ class TestMegaMHCState(MegaMHCFixture, CustomTestCase):
         self.hc = self.hc._replace(cfg=self.cfg._replace(sinkhorn_iters=20))
         buf = object()
         fp4 = Tensor((192, 2560), "u8")
-        fp4_scale = Tensor((192, 160), "u8")
+        packed = Tensor((192, 80), "u16")
+        legacy = Tensor((192, 160), "u8")
+        target = Mock(side_effect=[(buf, fp4, packed), (buf, fp4, legacy)])
         self.next = self.next._replace(
             hc=self.hc,
             accepts_shared_token_fp8=True,
-            ppu_routed_mxfp4_target=lambda *_: (buf, fp4, fp4_scale),
+            ppu_routed_mxfp4_target=target,
         )
         self.batch.forward_mode.is_target_verify = lambda: True
         self.batch.forward_mode.is_extend_without_speculative = lambda: False
@@ -639,28 +648,45 @@ class TestMegaMHCState(MegaMHCFixture, CustomTestCase):
             envs.SGLANG_OPT_DSV41_MEGA_MHC_TOKEN_FP8.override(True),
             envs.SGLANG_OPT_DSV41_MEGA_MHC_ROUTED_MXFP4.override(True),
         ):
-            for enabled, binding in ((False, True), (True, False), (True, True)):
-                signature = "shared_fp8_sglang_compat: bool" if binding else ""
-                self.backend.mega_mhc.__doc__ = (
-                    f"mega_mhc(y_token_sf: Tensor, y_fp4: Tensor, y_fp4_sf: Tensor, {signature})"
+            for fp4_scale in (packed, legacy):
+                state = self.boundary(inputs(192))
+                kwargs = self.backend.mega_mhc.call_args.kwargs
+                tag = getattr(state.input.rows, self.ns["PPU_MHC_SHARED_FP8_TAG"], None)
+                self.assertEqual(
+                    state.input.rows._ppu_mhc_routed_mxfp4, (buf, 192, fp4_scale)
                 )
-                self.ns["_supports_shared_fp8_compat_binding"].cache_clear()
-                with envs.SGLANG_OPT_DSV41_MEGA_MHC_SHARED_FP8.override(enabled):
-                    state = self.boundary(inputs(192))
-                    kwargs = self.backend.mega_mhc.call_args.kwargs
-                    tag = getattr(state.input.rows, self.ns["PPU_MHC_SHARED_FP8_TAG"], None)
-                    self.assertEqual(state.input.rows._ppu_mhc_routed_mxfp4, (buf, 192, fp4_scale))
-                    self.assertIs(kwargs["y_fp4"], fp4)
-                    if enabled and binding:
-                        self.assertTrue(kwargs["shared_fp8_sglang_compat"])
-                        self.assertIs(tag.values, kwargs["y_fp8"])
-                        self.assertIs(tag.scale, kwargs["y_token_sf"])
-                        self.assertFalse(self.ns["can_use_mega_mhc_shared_fp8"](self.batch, 160, 20))
-                        self.batch.forward_mode.is_target_verify = lambda: False
-                        self.assertFalse(self.ns["can_use_mega_mhc_shared_fp8"](self.batch, 192, 20))
-                    else:
-                        self.assertNotIn("shared_fp8_sglang_compat", kwargs)
-                        self.assertIsNone(tag)
+                self.assertIs(kwargs["y_fp4"], fp4)
+                self.assertIs(kwargs["y_fp4_sf"], fp4_scale)
+                self.assertNotIn("shared_fp8_sglang_compat", kwargs)
+                if fp4_scale is packed:
+                    self.assertIs(tag.values, kwargs["y_fp8"])
+                    self.assertIs(tag.scale, kwargs["y_token_sf"])
+                else:
+                    self.assertNotIn("y_token_sf", kwargs)
+                    self.assertIsNone(tag)
+            target.assert_called_with(192, "cuda:0", direct=True)
+
+    def test_mxfp4_direct_tag_requires_exact_packed_workspace(self):
+        key = "_ppu_mhc_routed_mxfp4"
+        guard = load_definitions(
+            MEGA_MOE,
+            ["_ppu_mhc_direct_mxfp4_ready"],
+            {"torch": self.ns["torch"], "PPU_MHC_ROUTED_MXFP4_TAG": key},
+        )["_ppu_mhc_direct_mxfp4_ready"]
+        rows = Tensor((192, 5120))
+        packed_scale = Tensor((192, 80), "u16")
+        buf = SimpleNamespace(x_sf=Tensor((1, 3, 256, 80), "u16"))
+        self.assertFalse(guard(rows, buf, 192))
+        setattr(rows, key, (buf, 192, packed_scale))
+        self.assertTrue(guard(rows, buf, 192))
+        self.assertFalse(guard(rows, buf, 128))
+        other = SimpleNamespace(x_sf=buf.x_sf)
+        self.assertFalse(guard(rows, other, 192))
+        packed_scale.data_ptr = lambda: 32
+        self.assertFalse(guard(rows, buf, 192))
+        packed_scale.data_ptr = buf.x_sf.data_ptr
+        packed_scale.dtype = "u8"
+        self.assertFalse(guard(rows, buf, 192))
 
     def test_transport_preserves_split_only_with_unchanged_local_rows(self):
         def init(transport, layer, hidden_states, batch, *args, **kwargs):
@@ -1129,6 +1155,7 @@ class TestMegaMHCState(MegaMHCFixture, CustomTestCase):
                     self.assertIsNone(state.stats)
         self.backend.mega_mhc.assert_not_called()
         self.assertEqual(self.kernels.mhc_post.call_count, 4)
+
     def test_verify_seam_follows_decode_flag(self):
         self.next = self.next._replace(extend=False)
         self.batch.forward_mode.is_extend_without_speculative = lambda: False
@@ -1271,6 +1298,7 @@ class TestMegaMHCState(MegaMHCFixture, CustomTestCase):
                 ]
                 model = SimpleNamespace(
                     pp_group=SimpleNamespace(world_size=1),
+                    engram_wkv_stream=None,
                     engram_hasher=(lambda *args: object())
                     if engram_index is not None
                     else None,

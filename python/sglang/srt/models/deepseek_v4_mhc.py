@@ -32,7 +32,6 @@ import torch.nn.functional as F
 from sglang.kernels.ops.layernorm.mhc_mega import (
     can_use_mega_mhc_decode,
     can_use_mega_mhc_prefill,
-    can_use_mega_mhc_shared_fp8,
     can_use_mega_mhc_token_fp8,
     try_mhc_mega_boundary,
 )
@@ -296,7 +295,7 @@ class HcNextBoundary(NamedTuple):
     extend: bool = False
     accepts_token_fp8: bool = False
     accepts_shared_token_fp8: bool = False
-    ppu_routed_mxfp4_target: Optional[Callable[[int, torch.device], Any]] = None
+    ppu_routed_mxfp4_target: Optional[Callable[..., Any]] = None
 
 
 def is_local_extend(forward_batch: Optional[ForwardBatch]) -> bool:
@@ -355,7 +354,7 @@ def accepts_shared_token_fp8(layer) -> bool:
     return True
 
 
-def ppu_routed_mxfp4_target_of(layer) -> Optional[Callable[[int, torch.device], Any]]:
+def ppu_routed_mxfp4_target_of(layer) -> Optional[Callable[..., Any]]:
     if not get_platform().is_sail:
         return None
     mlp = getattr(layer, "mlp", None)
@@ -380,7 +379,7 @@ def make_boundary(
     extend: bool = False,
     accepts_token_fp8: bool = False,
     accepts_shared_token_fp8: bool = False,
-    ppu_routed_mxfp4_target: Optional[Callable[[int, torch.device], Any]] = None,
+    ppu_routed_mxfp4_target: Optional[Callable[..., Any]] = None,
 ) -> HcNextBoundary:
     """Can this hyper-connection's norm fold into the previous post, and does its
     sublayer take a pre-quantized input."""
@@ -929,27 +928,22 @@ def _post_fusion(
             and moe_input is None
             and padded_extend_real_tokens(y.shape[0], forward_batch) is None
         ):
-            routed_mxfp4 = next.ppu_routed_mxfp4_target(y.shape[0], y.device)
+            mode = forward_batch.forward_mode
+            routed_mxfp4 = next.ppu_routed_mxfp4_target(
+                y.shape[0],
+                y.device,
+                direct=mode.is_decode() or mode.is_target_verify(),
+            )
             if routed_mxfp4 is not None:
                 _, y_fp4, y_fp4_sf = routed_mxfp4
-        shared_fp8_sglang_compat = (
-            y_fp4 is not None
-            and next.accepts_shared_token_fp8
-            and can_use_mega_mhc_shared_fp8(
-                forward_batch, y.shape[0], next_hc.cfg.sinkhorn_iters
-            )
-        )
+        # Native row FP8 can accompany direct packed MXFP4, not the legacy
+        # uncompressed scale handoff through pre-dispatch.
         if (
             y_fp8 is None
+            and (y_fp4_sf is None or y_fp4_sf.dtype == torch.uint16)
             and moe_input is None
-            and (
-                shared_fp8_sglang_compat
-                or (
-                    y_fp4 is None
-                    and (next.accepts_token_fp8 or next.accepts_shared_token_fp8)
-                    and can_use_mega_mhc_token_fp8(forward_batch, y.shape[0])
-                )
-            )
+            and (next.accepts_token_fp8 or next.accepts_shared_token_fp8)
+            and can_use_mega_mhc_token_fp8(forward_batch, y.shape[0])
             # A TP-padded extend batch runs attention on its real-row prefix and
             # discards the rest, so a pair emitted for all rows is never read.
             and padded_extend_real_tokens(y.shape[0], forward_batch) is None
@@ -979,7 +973,6 @@ def _post_fusion(
             y_token_sf=y_token_sf,
             y_fp4=y_fp4,
             y_fp4_sf=y_fp4_sf,
-            shared_fp8_sglang_compat=shared_fp8_sglang_compat,
         )
         if result is not None:
             updated, normalized, stats = result

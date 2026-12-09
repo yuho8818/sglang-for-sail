@@ -510,7 +510,24 @@ def _mega_moe_input_in_buffer(rows: torch.Tensor, buf, num_tokens: int) -> bool:
     return tag is not None and tag[0] is buf and tag[1] == num_tokens
 
 
-def ppu_mega_moe_mxfp4_target(moe: DeepseekV2MoE, rows: int, device: torch.device):
+def _ppu_mhc_direct_mxfp4_ready(rows: torch.Tensor, buf, num_tokens: int) -> bool:
+    tag = getattr(rows, PPU_MHC_ROUTED_MXFP4_TAG, None)
+    if tag is None or tag[0] is not buf or tag[1] != num_tokens:
+        return False
+    packed_sf = tag[2]
+    return (
+        packed_sf.dtype == torch.uint16
+        and packed_sf.shape == (num_tokens, rows.shape[-1] // 64)
+        and packed_sf.is_contiguous()
+        and packed_sf.device == rows.device
+        and buf.x_sf.ndim == 4
+        and packed_sf.data_ptr() == buf.x_sf.data_ptr()
+    )
+
+
+def ppu_mega_moe_mxfp4_target(
+    moe: DeepseekV2MoE, rows: int, device: torch.device, *, direct: bool = False
+):
     from sglang.kernels.ops.layernorm.mhc_mega import supports_routed_mxfp4_fusion
 
     if (
@@ -529,6 +546,16 @@ def ppu_mega_moe_mxfp4_target(moe: DeepseekV2MoE, rows: int, device: torch.devic
     y_fp4 = buf.x[:rows]
     if y_fp4.dtype != torch.uint8 or not y_fp4.is_contiguous():
         return None
+    if direct and buf.x_sf.ndim == 4:
+        packed_sf = buf.x_sf[0, 0, :rows]
+        if (
+            packed_sf.dtype == torch.uint16
+            and packed_sf.shape == (rows, moe.config.hidden_size // 64)
+            and packed_sf.device == device
+            and packed_sf.is_contiguous()
+            and packed_sf.data_ptr() % 16 == 0
+        ):
+            return buf, y_fp4, packed_sf
     y_fp4_sf = torch.empty(
         (rows, moe.config.hidden_size // 32), dtype=torch.uint8, device=device
     )
@@ -590,13 +617,24 @@ def _run_mega_routed(
     if should_use_mega_gate(moe, hidden_states, forward_batch):
         import deep_gemm
 
+        mma_type = _mega_moe_mma_type(moe.experts)
+        gate_buf = (
+            buf
+            if mma_type == "fp8xfp4"
+            or (
+                _is_sail
+                and mma_type == "mxf4xmxf4"
+                and num_tokens > 0
+                and _ppu_mhc_direct_mxfp4_ready(hidden_states, buf, num_tokens)
+            )
+            else None
+        )
         with _configure_mega_moe_deep_gemm_num_sms(deep_gemm):
             routing = run_mega_gate(
                 moe,
                 hidden_states,
                 input_ids_global,
-                # Only the fp8xfp4 pre-dispatch can skip its top-k copy (kCopyTopk).
-                buf if _mega_moe_mma_type(moe.experts) == "fp8xfp4" else None,
+                gate_buf,
                 forward_batch,
             )
 
@@ -731,8 +769,13 @@ def run_mega_routed_experts(
         )
 
     topk_ids_dtype = torch.int64 if _is_sail else torch.int32
+    direct_ppu_mxfp4 = _is_sail and mma_type == "mxf4xmxf4" and routing_in_buffer
     if routing_in_buffer:
-        assert num_tokens > 0 and _device_sm != 90 and mma_type == "fp8xfp4"
+        assert num_tokens > 0 and _device_sm != 90
+        assert mma_type == "fp8xfp4" or (
+            direct_ppu_mxfp4
+            and _ppu_mhc_direct_mxfp4_ready(hidden_states, buf, num_tokens)
+        )
         topk_ids_in = topk_weights_in = None
     elif num_tokens > 0:
         topk_ids_in = topk_ids.to(topk_ids_dtype)
@@ -805,7 +848,10 @@ def run_mega_routed_experts(
 
     global_num_tokens = _mega_moe_global_tokens_hint(buf)
     mega_kwargs = {"recipe": (1, 1, 32)}
-    if _is_sail:
+    if direct_ppu_mxfp4:
+        # MegaMHC and MegaGate already staged the activations, scales and routes.
+        pass
+    elif _is_sail:
         mxfp4_tag = getattr(hidden_states, PPU_MHC_ROUTED_MXFP4_TAG, None)
         prequant_x_sf = (
             mxfp4_tag[2]
@@ -814,6 +860,7 @@ def run_mega_routed_experts(
                 and mma_type == "mxf4xmxf4"
                 and mxfp4_tag[0] is buf
                 and mxfp4_tag[1] == num_tokens
+                and mxfp4_tag[2].dtype == torch.uint8
             )
             else None
         )
