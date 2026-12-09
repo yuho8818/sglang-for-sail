@@ -286,9 +286,12 @@ class DsparkDraftSampler:
                 MarkovW2Cache, W2Kernel,
             )
 
-            self._w2_row_cache = MarkovW2Cache(
-                device, W2Kernel(),
-            )
+            try:
+                kernel = W2Kernel()
+            except FileNotFoundError:
+                self._w2_row_cache_enabled = False
+                return None
+            self._w2_row_cache = MarkovW2Cache(device, kernel)
             self._w2_cache_weight = weight
             head._draft_w2_cache = self._w2_row_cache
         # The single full-B64 replay stream owns both dependent steps.
