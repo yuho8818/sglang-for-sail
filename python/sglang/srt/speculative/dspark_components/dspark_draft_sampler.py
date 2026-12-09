@@ -62,7 +62,7 @@ class DsparkDraftSampler:
         self.model = model
         self.markov_head = model.markov_head
         self._anchor_w2_stream = None
-        self._w2_row_cache_enabled = os.environ.get("SGLANG_EXPERIMENT_PPU_DSV41_DRAFT_MARKOV_W2_CACHE") == "1"
+        self._w2_row_cache_enabled = os.environ.get("SGLANG_EXPERIMENT_PPU_DSV41_DRAFT_MARKOV_W2_CACHE", "1") == "1"
         self._w2_row_cache = None
         self._w2_cache_weight = None
         if (
