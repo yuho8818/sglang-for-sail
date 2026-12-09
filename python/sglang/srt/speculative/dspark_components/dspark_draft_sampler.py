@@ -63,7 +63,7 @@ class DsparkDraftSampler:
         self.markov_head = model.markov_head
         self._anchor_w2_stream = None
         if (
-            os.environ.get("SGLANG_EXPERIMENT_PPU_DSV41_DRAFT_ANCHOR_W2_OVERLAP") == "1"
+            os.environ.get("SGLANG_EXPERIMENT_PPU_DSV41_DRAFT_ANCHOR_W2_OVERLAP", "1") == "1"
             and is_sail()
         ):
             from sglang.srt.models.deepseek_v4_dspark import DSparkV4MarkovHead
