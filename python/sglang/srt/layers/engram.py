@@ -1847,7 +1847,7 @@ class Engram(nn.Module):
     ):
         super().__init__()
         self.layer_hash_index = layout.layer_ids.index(layer_id)
-        self._wkv_row_cache_enabled = os.environ.get("SGLANG_EXPERIMENT_PPU_DSV41_ENGRAM_WKV_ROW_CACHE") == "1"
+        self._wkv_row_cache_enabled = os.environ.get("SGLANG_EXPERIMENT_PPU_DSV41_ENGRAM_WKV_ROW_CACHE", "1") == "1"
         self._wkv_row_cache = None
         self.image_token_id = image_token_id
         self.eps = config.rms_norm_eps
