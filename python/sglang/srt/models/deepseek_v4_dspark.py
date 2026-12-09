@@ -12,6 +12,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from sglang.kernels.ops.attention.dsv4 import fused_q_norm_rope, fused_rope_inplace
+from sglang.kernels.ops.gemm.ppu_b64_dispatch import ppu_b64_cu_count
 from sglang.kernels.ops.speculative.dspark.dspark_draft_model import CommitKvProj
 from sglang.srt.configs.deepseek_v4 import DeepSeekV4Config
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
@@ -191,7 +192,9 @@ class DSparkAttention(MqaAttentionBase):
         self.alt_streams = alt_streams
         self._multi_stream_bs_limit = 128 if get_platform().is_blackwell else 64
         self._joint_qkva_enabled = (
-            _is_sail and self.is_dsv41 and self.attn_tp_size == 1
+            _is_sail
+            and self.is_dsv41
+            and self.attn_tp_size == 1
             and os.environ.get("SGLANG_EXPERIMENT_PPU_DSV41_DRAFT_QKVA_PACK") == "1"
         )
         self._joint_qkva_weight = None
@@ -226,18 +229,25 @@ class DSparkAttention(MqaAttentionBase):
         if refreshed is None:
             raise ValueError("Draft QKV weight layout changed during reload")
         # Existing graph captures retain the original buffer addresses.
-        self._joint_qkva_weight[0].view(torch.uint8).copy_(refreshed[0].view(torch.uint8))
+        self._joint_qkva_weight[0].view(torch.uint8).copy_(
+            refreshed[0].view(torch.uint8)
+        )
         self._joint_qkva_weight[1].copy_(refreshed[1])
 
     def _joint_qkva(self, x_proj, forward_batch, pool):
         if (
-            not self._joint_qkva_enabled or not pool.uniform_fp8 or is_unified_kv_triton()
+            not self._joint_qkva_enabled
+            or not pool.uniform_fp8
+            or is_unified_kv_triton()
             or not forward_batch.forward_mode.is_target_verify()
             or not isinstance(x_proj, tuple)
-            or x_proj[0].shape != (192, 5120) or x_proj[2] != torch.bfloat16
+            or x_proj[0].shape != (192, 5120)
+            or x_proj[2] != torch.bfloat16
             or not envs.SGLANG_SAIL_DEEPGEMM_DENSE.get()
-            or torch.cuda.get_device_properties(x_proj[0].device).multi_processor_count != 36
         ):
+            return None
+        cu_count = ppu_b64_cu_count(x_proj[0].device)
+        if cu_count is None:
             return None
         if self._joint_qkva_weight is None:
             # CUDA graph warmup prepares read-only weights after quantization.
@@ -253,8 +263,10 @@ class DSparkAttention(MqaAttentionBase):
 
         projected = x_proj[0].new_empty((192, 1792), dtype=torch.bfloat16)
         deep_gemm.fp8_gemm_nt(
-            x_proj[:2], self._joint_qkva_weight, projected,
-            configs=(36, 192, 64, 256, 48, 32, 3, (0, 0, 0)),
+            x_proj[:2],
+            self._joint_qkva_weight,
+            projected,
+            configs=(cu_count, 192, 64, 256, 48, 32, 3, (0, 0, 0)),
         )
         return projected.split((1280, 512), dim=1)
 
@@ -295,14 +307,18 @@ class DSparkAttention(MqaAttentionBase):
             positions=positions,
         )
 
-    def _run_draft_fp8_projection(self, linear, activation, shape, tile):
-        from sglang.kernels.ops.quantization.fp8_kernel import sglang_per_token_quant_fp8
+    def _run_draft_fp8_projection(self, linear, activation, shape, tile, cu_count):
+        from sglang.kernels.ops.quantization.fp8_kernel import (
+            sglang_per_token_quant_fp8,
+        )
         from sglang.srt.layers.quantization.fp8_utils import is_per_token_fp8_linear
 
         width, inner = shape
         if (
-            activation.shape != (192, inner) or activation.dtype != torch.bfloat16
-            or not activation.is_contiguous() or getattr(linear, "bias", None) is not None
+            activation.shape != (192, inner)
+            or activation.dtype != torch.bfloat16
+            or not activation.is_contiguous()
+            or getattr(linear, "bias", None) is not None
             or getattr(linear, "use_decode_attn_tp", False)
             or getattr(linear, "gather_output", False)
             or not is_per_token_fp8_linear(linear)
@@ -315,8 +331,10 @@ class DSparkAttention(MqaAttentionBase):
         quantized = sglang_per_token_quant_fp8(activation)
         out = activation.new_empty((192, width))
         deep_gemm.fp8_gemm_nt(
-            quantized, (linear.weight.t(), linear.weight_scale), out,
-            configs=(36, *tile, (0, 0, 0)),
+            quantized,
+            (linear.weight.t(), linear.weight_scale),
+            out,
+            configs=(cu_count, *tile, (0, 0, 0)),
         )
         return out
 
@@ -327,7 +345,7 @@ class DSparkAttention(MqaAttentionBase):
         q_out: Optional[torch.Tensor] = None,
         *,
         projected_q: Optional[torch.Tensor] = None,
-        tune_gemms: bool = False,
+        projection_cu_count: Optional[int] = None,
     ) -> torch.Tensor:
         if projected_q is None:
             q, _ = self.wq_a(x)
@@ -335,9 +353,13 @@ class DSparkAttention(MqaAttentionBase):
             q = projected_q
         q = self.q_norm(q)
         tuned = None
-        if tune_gemms:
+        if projection_cu_count is not None:
             tuned = self._run_draft_fp8_projection(
-                self.wq_b, q, (32768, 1280), (192, 256, 128, 48, 64, 3),
+                self.wq_b,
+                q,
+                (32768, 1280),
+                (192, 256, 128, 48, 64, 3),
+                projection_cu_count,
             )
         if tuned is None:
             q, _ = self.wq_b(q)
@@ -413,14 +435,20 @@ class DSparkAttention(MqaAttentionBase):
         pool = _resolve_dspark_pool()
         attn_backend = get_attn_backend()
         rd = self.rope_head_dim
-        tune_gemms = (
-            _is_sail and self.is_dsv41 and self.attn_tp_size == 1
-            and os.environ.get("SGLANG_EXPERIMENT_PPU_DSV41_DRAFT_ATTN_FP8_TILES") == "1"
+        projection_cu_count = None
+        if (
+            _is_sail
+            and self.is_dsv41
+            and self.attn_tp_size == 1
+            and os.environ.get("SGLANG_EXPERIMENT_PPU_DSV41_DRAFT_ATTN_FP8_TILES")
+            == "1"
             and forward_batch.forward_mode.is_target_verify()
-            and get_is_capture_mode() and hidden_states.shape == (192, 5120)
-            and pool.uniform_fp8 and envs.SGLANG_SAIL_DEEPGEMM_DENSE.get()
-            and torch.cuda.get_device_properties(hidden_states.device).multi_processor_count == 36
-        )
+            and get_is_capture_mode()
+            and hidden_states.shape == (192, 5120)
+            and pool.uniform_fp8
+            and envs.SGLANG_SAIL_DEEPGEMM_DENSE.get()
+        ):
+            projection_cu_count = ppu_b64_cu_count(hidden_states.device)
 
         enable_multi_stream = (
             self.alt_streams is not None
@@ -474,10 +502,19 @@ class DSparkAttention(MqaAttentionBase):
             kv.record_stream(store_stream)
             with torch.cuda.stream(store_stream):
                 self._store_block_kv(
-                    kv=kv, positions=positions, forward_batch=forward_batch,
-                    attn_backend=attn_backend, pool=pool,
+                    kv=kv,
+                    positions=positions,
+                    forward_batch=forward_batch,
+                    attn_backend=attn_backend,
+                    pool=pool,
                 )
-            q = self._compute_q(x_proj, positions, q_out=q_out, projected_q=q_a, tune_gemms=tune_gemms)
+            q = self._compute_q(
+                x_proj,
+                positions,
+                q_out=q_out,
+                projected_q=q_a,
+                projection_cu_count=projection_cu_count,
+            )
             current.wait_stream(store_stream)
         elif enable_multi_stream:
             current_stream = torch.get_device_module().current_stream()
@@ -495,7 +532,12 @@ class DSparkAttention(MqaAttentionBase):
                     attn_backend=attn_backend,
                     pool=pool,
                 )
-            q = self._compute_q(x_proj, positions, q_out=q_out, tune_gemms=tune_gemms)
+            q = self._compute_q(
+                x_proj,
+                positions,
+                q_out=q_out,
+                projection_cu_count=projection_cu_count,
+            )
             current_stream.wait_stream(stream_kv)
         else:
             kv = self.kv_proj_only(x_proj)
@@ -506,7 +548,12 @@ class DSparkAttention(MqaAttentionBase):
                 attn_backend=attn_backend,
                 pool=pool,
             )
-            q = self._compute_q(x_proj, positions, q_out=q_out, tune_gemms=tune_gemms)
+            q = self._compute_q(
+                x_proj,
+                positions,
+                q_out=q_out,
+                projection_cu_count=projection_cu_count,
+            )
 
         if q_padded is not None:
             q = q_padded
@@ -567,9 +614,13 @@ class DSparkAttention(MqaAttentionBase):
             o = torch.einsum("bgd,grd->bgr", o.float(), wo_a.float()).to(q.dtype)
         value = o.reshape(o.shape[0], o.shape[1] * o.shape[2])
         out = None
-        if tune_gemms:
+        if projection_cu_count is not None:
             out = self._run_draft_fp8_projection(
-                self.wo_b, value, (5120, 8192), (192, 160, 128, 48, 32, 3),
+                self.wo_b,
+                value,
+                (5120, 8192),
+                (192, 160, 128, 48, 32, 3),
+                projection_cu_count,
             )
         if out is None:
             out, _ = self.wo_b(value, skip_all_reduce=defer_all_reduce)
@@ -1229,44 +1280,67 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
     def _forward_impl(self, input_ids, positions, forward_batch, input_embeds):
         if (
             os.environ.get("SGLANG_EXPERIMENT_PPU_DSV41_DRAFT_MHC_MATERIALIZE") == "1"
-            and _is_cuda and _is_sail and self.hc_pre_from_prev_sublayer
-            and self.hc_mult == 4 and self.alt_streams is not None
-            and input_ids.numel() == 192 and forward_batch.forward_mode.is_target_verify()
+            and _is_cuda
+            and _is_sail
+            and self.hc_pre_from_prev_sublayer
+            and self.hc_mult == 4
+            and self.alt_streams is not None
+            and input_ids.numel() == 192
+            and forward_batch.forward_mode.is_target_verify()
             and get_is_capture_mode()
             and (input_embeds is None or input_embeds.ndim == 2)
         ):
-            embeds = self.embed_tokens(input_ids) if input_embeds is None else input_embeds
+            embeds = (
+                self.embed_tokens(input_ids) if input_embeds is None else input_embeds
+            )
             first = self.stages[0]
             main = torch.cuda.current_stream()
             side = self.alt_streams[0]
             side.wait_stream(main)
             embeds.record_stream(side)
             with torch.cuda.stream(side):
-                from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+                from sglang.srt.batch_invariant_ops import (
+                    is_batch_invariant_mode_enabled,
+                )
 
                 hc = first.attn_hc
                 if (
-                    embeds.is_contiguous() and embeds.dtype == torch.bfloat16
-                    and embeds.shape == (192, 5120) and hc is not None
-                    and hc.bf16_parts is not None and mhc.supports_sail_decode_stats()
+                    embeds.is_contiguous()
+                    and embeds.dtype == torch.bfloat16
+                    and embeds.shape == (192, 5120)
+                    and hc is not None
+                    and hc.bf16_parts is not None
+                    and mhc.supports_sail_decode_stats()
                     and get_platform().device_sm // 10 == 8
                     and not is_batch_invariant_mode_enabled()
                 ):
-                    from sglang.kernels.ops.layernorm.mhc import hc_mix_stats_sinkhorn_bf16x3
+                    from sglang.kernels.ops.layernorm.mhc import (
+                        hc_mix_stats_sinkhorn_bf16x3,
+                    )
 
                     # Same BF16×3, 64-slice dispatch as the PPU mHC stats hook.
                     residual = torch.empty(
                         (embeds.shape[0], self.hc_mult, embeds.shape[1]),
-                        dtype=embeds.dtype, device=embeds.device,
+                        dtype=embeds.dtype,
+                        device=embeds.device,
                     )
                     stats = hc_mix_stats_sinkhorn_bf16x3(
-                        embeds, hc.bf16_parts, hc.scale, hc.base, hc.cfg.sinkhorn_iters,
-                        hc.cfg.rms_eps, hc.cfg.eps, decode_grid=True, repeated_out=residual,
+                        embeds,
+                        hc.bf16_parts,
+                        hc.scale,
+                        hc.base,
+                        hc.cfg.sinkhorn_iters,
+                        hc.cfg.rms_eps,
+                        hc.cfg.eps,
+                        decode_grid=True,
+                        repeated_out=residual,
                     )
                 else:
                     residual = self._expand_hc(embeds)
                     stats = mhc.mix_stats(
-                        hc, residual, forward_mode=forward_batch.forward_mode,
+                        hc,
+                        residual,
+                        forward_mode=forward_batch.forward_mode,
                     )
             residual.record_stream(main)
             for tensor in stats:

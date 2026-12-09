@@ -64,7 +64,9 @@ class DsparkDraftSampler:
         self.model = model
         self.markov_head = model.markov_head
         self._anchor_w2_stream = None
-        self._w2_row_cache_enabled = os.environ.get("SGLANG_EXPERIMENT_PPU_DSV41_DRAFT_MARKOV_W2_CACHE", "1") == "1"
+        self._w2_row_cache_enabled = (
+            os.environ.get("SGLANG_EXPERIMENT_PPU_DSV41_DRAFT_MARKOV_W2_CACHE") == "1"
+        )
         self._w2_row_cache = None
         self._w2_cache_weight = None
         if (
@@ -73,7 +75,10 @@ class DsparkDraftSampler:
         ):
             from sglang.srt.models.deepseek_v4_dspark import DSparkV4MarkovHead
 
-            if type(self.markov_head) is DSparkV4MarkovHead and self.markov_head._is_dsv41:
+            if (
+                type(self.markov_head) is DSparkV4MarkovHead
+                and self.markov_head._is_dsv41
+            ):
                 self._anchor_w2_stream = torch.cuda.Stream(device=device)
         self.gamma = int(gamma)
         self.sample_from_anchor = bool(model.sample_from_anchor)
@@ -269,25 +274,32 @@ class DsparkDraftSampler:
             )
 
     def _get_w2_cache(self, device):
+        from sglang.kernels.ops.gemm.ppu_b64_dispatch import ppu_b64_cu_count
         from sglang.srt.model_executor.runner import get_is_capture_mode
         from sglang.srt.models.deepseek_v4_dspark import DSparkV4MarkovHead
         from sglang.srt.runtime_context import get_parallel
 
         head = self.markov_head
         if (
-            not is_sail() or type(head) is not DSparkV4MarkovHead
-            or not head._is_dsv41 or not head._opt_markov_w2_bf16
-            or head._ppu_bf16_markov_w2 or head._tp_shard is None
+            not is_sail()
+            or type(head) is not DSparkV4MarkovHead
+            or not head._is_dsv41
+            or not head._opt_markov_w2_bf16
+            or head._ppu_bf16_markov_w2
+            or head._tp_shard is None
             or torch.compiler.is_compiling()
             or get_parallel().attn_tp_size != 1
-            or torch.cuda.get_device_properties(device).multi_processor_count != 36
         ):
+            return None
+        cu_count = ppu_b64_cu_count(device)
+        if cu_count is None:
             return None
         shard = head._tp_shard
         weight = head.markov_w2.weight
         if (
             (shard.org_vocab_start, shard.org_vocab_end) != (0, 129280)
-            or weight.shape != (129280, 256) or weight.dtype != torch.bfloat16
+            or weight.shape != (129280, 256)
+            or weight.dtype != torch.bfloat16
             or not weight.is_contiguous()
         ):
             return None
@@ -295,11 +307,12 @@ class DsparkDraftSampler:
             if torch.cuda.is_current_stream_capturing():
                 return None
             from sglang.kernels.ops.speculative.dspark.draft_markov_w2_cache import (
-                MarkovW2Cache, W2Kernel,
+                MarkovW2Cache,
+                W2Kernel,
             )
 
             try:
-                kernel = W2Kernel()
+                kernel = W2Kernel(cu_count=cu_count)
             except FileNotFoundError:
                 self._w2_row_cache_enabled = False
                 return None
@@ -345,7 +358,13 @@ class DsparkDraftSampler:
             draft_tokens = self._tp_sync.sync(SpecTpSyncSite.DSPARK_DRAFT, draft_tokens)
             return draft_tokens, confidence_features
         cached_bias = None
-        if self._w2_row_cache_enabled and bs == 64 and self.gamma == 3 and self._markov_walker is None and not self._force_topk:
+        if (
+            self._w2_row_cache_enabled
+            and bs == 64
+            and self.gamma == 3
+            and self._markov_walker is None
+            and not self._force_topk
+        ):
             cached_bias = self._get_w2_cache(anchor.device)
         draft_tokens, _ = draft_markov_block(
             markov_head=self.markov_head,

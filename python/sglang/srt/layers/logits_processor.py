@@ -791,11 +791,14 @@ class LogitsProcessor(nn.Module):
                 )
             if (
                 is_sail()
-                and os.environ.get("SGLANG_EXPERIMENT_PPU_DSV41_VERIFY_GREEDY_TOP1", "1") == "1"
+                and os.environ.get("SGLANG_EXPERIMENT_PPU_DSV41_VERIFY_GREEDY_TOP1")
+                == "1"
             ):
                 from sglang.kernels.ops.gemm.verify_greedy_top1 import try_head
 
-                greedy_head = try_head(self, pruned_states, lm_head, logits_metadata, sample_indices)
+                greedy_head = try_head(
+                    self, pruned_states, lm_head, logits_metadata, sample_indices
+                )
                 if greedy_head is not None:
                     logits, greedy_ids = greedy_head
                     return LogitsProcessorOutput(

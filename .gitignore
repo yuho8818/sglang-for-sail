@@ -5,6 +5,9 @@ __pycache__/
 
 # C extensions
 *.so
+/python/sglang/kernels/ops/gemm/verify-head-top1.hgbin
+/python/sglang/kernels/ops/speculative/dspark/markov-cache-w2.hgbin
+/python/sglang/kernels/ops/embeddings/engram-wkv-row-cache.hgbin
 
 # Distribution / packaging
 .Python

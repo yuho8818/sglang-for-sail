@@ -114,7 +114,10 @@ from sglang.srt.utils.device import async_h2d, is_sail
 from sglang.srt.utils.log_utils import log_info_on_rank0
 
 if TYPE_CHECKING:
-    from sglang.srt.model_executor.model_runner import ModelRunner, SamplingPrewarmResult
+    from sglang.srt.model_executor.model_runner import (
+        ModelRunner,
+        SamplingPrewarmResult,
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -1283,13 +1286,18 @@ class DSparkWorkerV2(BaseSpecWorker):
                     self._verify_epilogue.begin_static_step(bs, fold_eligible)
                 allow_greedy_top1 = (
                     is_sail()
-                    and os.environ.get("SGLANG_EXPERIMENT_PPU_DSV41_VERIFY_GREEDY_TOP1", "1") == "1"
-                    and bs == 64 and self.verify_num_draft_tokens == 4
+                    and os.environ.get("SGLANG_EXPERIMENT_PPU_DSV41_VERIFY_GREEDY_TOP1")
+                    == "1"
+                    and not self._force_topk
+                    and bs == 64
+                    and self.verify_num_draft_tokens == 4
                     and self._verify_planner.mode_value == "static"
                     and self._verify_epilogue is None
-                    and not batch.return_logprob and not batch.has_grammar
+                    and not batch.return_logprob
+                    and not batch.has_grammar
                     and (
-                        sampling_info is None or (
+                        sampling_info is None
+                        or (
                             sampling_info.is_all_greedy
                             and not sampling_info.has_watermark_candidates
                             and sampling_info.sampling_mask_batch_indices is None

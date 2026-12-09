@@ -1692,10 +1692,13 @@ class MQALayer(MqaAttentionBase):
                     pack_indexer_q_b,
                 )
 
-                if get_uniform_qkv(
-                    packet_weights=getattr(self.wq_b, "mega_q_b_project", None)
+                if (
+                    get_uniform_qkv(
+                        packet_weights=getattr(self.wq_b, "mega_q_b_project", None)
+                        is not None
+                    )
                     is not None
-                ) is not None:
+                ):
                     pack_indexer_q_b(self)
         G, R = self.n_local_groups, self.o_lora_rank
         if _is_sail:

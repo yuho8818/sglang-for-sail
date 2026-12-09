@@ -15,12 +15,27 @@ P = ct.c_void_p
 
 
 class Scheduler(ct.Structure):
-    _fields_ = [("layout", P), ("m", ct.c_uint32), ("n", ct.c_uint32), ("k", ct.c_uint32)]
+    _fields_ = [
+        ("layout", P),
+        ("m", ct.c_uint32),
+        ("n", ct.c_uint32),
+        ("k", ct.c_uint32),
+    ]
 
 
 class Params(ct.Structure):
-    _fields_ = [("a", P), ("b", P), ("out", P), ("m", ct.c_int), ("n", ct.c_int), ("k", ct.c_int),
-                ("lda", ct.c_int), ("ldb", ct.c_int), ("ldd", ct.c_int), ("scheduler", Scheduler)]
+    _fields_ = [
+        ("a", P),
+        ("b", P),
+        ("out", P),
+        ("m", ct.c_int),
+        ("n", ct.c_int),
+        ("k", ct.c_int),
+        ("lda", ct.c_int),
+        ("ldb", ct.c_int),
+        ("ldd", ct.c_int),
+        ("scheduler", Scheduler),
+    ]
 
 
 @triton.jit
@@ -63,7 +78,8 @@ def _serve_or_promote(rows, cache, slots, miss, N: tl.constexpr, TILE: tl.conste
 
 
 class W2Kernel:
-    def __init__(self):
+    def __init__(self, *, cu_count: int):
+        self.cu_count = cu_count
         path = Path(__file__).with_name("markov-cache-w2.hgbin")
         if not path.is_file():
             raise FileNotFoundError(f"Build the PPU Draft Markov artifact at {path}")
@@ -71,7 +87,9 @@ class W2Kernel:
         load = self.bind("hgModuleLoad", ct.POINTER(P), ct.c_char_p)
         function = self.bind("hgModuleGetFunction", ct.POINTER(P), P, ct.c_char_p)
         attr = self.bind("hgFuncSetAttribute", P, ct.c_int, ct.c_int)
-        self.launch = self.bind("hgLaunchKernel", P, *(ct.c_uint,) * 7, P, ct.POINTER(P), P)
+        self.launch = self.bind(
+            "hgLaunchKernel", P, *(ct.c_uint,) * 7, P, ct.POINTER(P), P
+        )
         self.module = P()
         self.handle = P()
         self.check(load(ct.byref(self.module), os.fsencode(path)))
@@ -90,12 +108,36 @@ class W2Kernel:
             raise RuntimeError(f"Draft Markov W2 PPU call returned {code}")
 
     def project(self, activation, weight, output, miss):
-        params = Params(activation.data_ptr(), weight.data_ptr(), output.data_ptr(),
-                        ROWS, VOCAB, HIDDEN, HIDDEN, HIDDEN, VOCAB, Scheduler(None, ROWS, VOCAB, HIDDEN))
+        params = Params(
+            activation.data_ptr(),
+            weight.data_ptr(),
+            output.data_ptr(),
+            ROWS,
+            VOCAB,
+            HIDDEN,
+            HIDDEN,
+            HIDDEN,
+            VOCAB,
+            Scheduler(None, ROWS, VOCAB, HIDDEN),
+        )
         flag = P(miss.data_ptr())
         argv = (P * 2)(ct.addressof(params), ct.addressof(flag))
         stream = torch.cuda.current_stream().cuda_stream
-        self.check(self.launch(self.handle, 36, 1, 1, THREADS, 1, 1, SMEM, stream, argv, None))
+        self.check(
+            self.launch(
+                self.handle,
+                self.cu_count,
+                1,
+                1,
+                THREADS,
+                1,
+                1,
+                SMEM,
+                stream,
+                argv,
+                None,
+            )
+        )
 
 
 class MarkovW2Cache:
@@ -117,10 +159,24 @@ class MarkovW2Cache:
         output = torch.empty((ROWS, VOCAB), dtype=torch.bfloat16, device=weight.device)
         slots = torch.empty((ROWS,), dtype=torch.int32, device=weight.device)
         missing = torch.empty((), dtype=torch.int32, device=weight.device)
-        _resolve[(1,)](tokens, self.mapping, self.keys, self.cursor, slots, missing,
-                      CAPACITY, num_warps=4)
+        _resolve[(1,)](
+            tokens,
+            self.mapping,
+            self.keys,
+            self.cursor,
+            slots,
+            missing,
+            CAPACITY,
+            num_warps=4,
+        )
         self.kernel.project(activation, weight, output, missing)
         _serve_or_promote[(ROWS, triton.cdiv(VOCAB, 2048))](
-            output, self.rows, slots, missing, VOCAB, 2048, num_warps=4,
+            output,
+            self.rows,
+            slots,
+            missing,
+            VOCAB,
+            2048,
+            num_warps=4,
         )
         return output, missing

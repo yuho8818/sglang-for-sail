@@ -2689,13 +2689,20 @@ def _hc_mix_stats_bf16x3_kernel(
         k = ks + block * BLOCK_K
         if SOURCE_K != K:
             source_k = k % SOURCE_K
-            x = tl.load(X + rows[:, None].to(tl.int64) * SOURCE_K + source_k[None, :],
-                        rows[:, None] < M, 0)
-            tl.store(REPEAT_OUT + rows[:, None].to(tl.int64) * K + k[None, :],
-                     x, rows[:, None] < M)
+            x = tl.load(
+                X + rows[:, None].to(tl.int64) * SOURCE_K + source_k[None, :],
+                rows[:, None] < M,
+                0,
+            )
+            tl.store(
+                REPEAT_OUT + rows[:, None].to(tl.int64) * K + k[None, :],
+                x,
+                rows[:, None] < M,
+            )
         else:
-            x = tl.load(X + rows[:, None].to(tl.int64) * K + k[None, :],
-                        rows[:, None] < M, 0)
+            x = tl.load(
+                X + rows[:, None].to(tl.int64) * K + k[None, :], rows[:, None] < M, 0
+            )
         offsets = cols[None, :] * K + k[:, None]
         w_hi = tl.load(W_HI + offsets, cols[None, :] < MIX_COLS, 0)
         w_mid = tl.load(W_MID + offsets, cols[None, :] < MIX_COLS, 0)
