@@ -1282,7 +1282,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 ):
                     self._verify_epilogue.begin_static_step(bs, fold_eligible)
                 allow_greedy_top1 = (
-                    os.environ.get("SGLANG_EXPERIMENT_PPU_DSV41_VERIFY_GREEDY_TOP1") == "1"
+                    os.environ.get("SGLANG_EXPERIMENT_PPU_DSV41_VERIFY_GREEDY_TOP1", "1") == "1"
                     and bs == 64 and self.verify_num_draft_tokens == 4
                     and self._verify_planner.mode_value == "static"
                     and self._verify_epilogue is None
