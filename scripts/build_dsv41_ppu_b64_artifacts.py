@@ -9,6 +9,7 @@ from pathlib import Path
 
 KERNELS = {
     "verify-head-top1": "gemm",
+    "markov-cache-w2": "speculative/dspark",
     "engram-wkv-row-cache": "embeddings",
 }
 
