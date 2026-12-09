@@ -245,6 +245,7 @@ def _draft_step(
     *,
     hidden_states: Optional[torch.Tensor],
     state: Optional[torch.Tensor],
+    precomputed_bias: Optional[torch.Tensor],
     temperatures: torch.Tensor,
     noise: DraftNoise,
     step: int,
@@ -265,9 +266,12 @@ def _draft_step(
                 w2_weight=w2_weight,
             )
             return tokens, state
-    bias, state = markov_head.step_bias(
-        prev_tokens, hidden_states=hidden_states, state=state
-    )
+    if precomputed_bias is None:
+        bias, state = markov_head.step_bias(
+            prev_tokens, hidden_states=hidden_states, state=state
+        )
+    else:
+        bias = precomputed_bias
     shard = markov_head.vocab_shard
     if force_topk:
         assert shard is None and logits_out is not None
@@ -326,6 +330,7 @@ def draft_markov_block(
     sharded_accept: bool = False,
     force_topk: int = 0,
     preselect_topk: bool = False,
+    first_bias: Optional[torch.Tensor] = None,
     top_ks: Optional[torch.Tensor] = None,
     top_ps: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
@@ -373,6 +378,7 @@ def draft_markov_block(
             base_logits[:, step],
             hidden_states=None if draft_hidden is None else draft_hidden[:, step],
             state=state,
+            precomputed_bias=first_bias if step == 0 else None,
             temperatures=step_temperatures,
             noise=noise,
             step=step,
