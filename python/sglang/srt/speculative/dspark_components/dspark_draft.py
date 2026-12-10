@@ -269,7 +269,18 @@ def _draft_step(
                 w2_weight=w2_weight,
             )
             return tokens, state
-    if precomputed_bias is None:
+    corrected = None
+    project = getattr(markov_head, "step_corrected_logits", None)
+    if (
+        precomputed_bias is None
+        and force_topk
+        and compact_out is not None
+        and project is not None
+    ):
+        corrected = project(prev_tokens, base_logits)
+    if corrected is not None:
+        bias = None
+    elif precomputed_bias is None:
         bias, state = markov_head.step_bias(
             prev_tokens, hidden_states=hidden_states, state=state
         )
@@ -293,6 +304,7 @@ def _draft_step(
                 logits_out=logits_out,
                 compact_out=compact_out,
                 step_dtype=markov_head.step_logits_dtype(base_logits.dtype),
+                corrected_logits=corrected,
             ),
             state,
         )
