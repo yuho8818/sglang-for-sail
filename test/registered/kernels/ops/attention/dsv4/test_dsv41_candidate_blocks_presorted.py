@@ -1,5 +1,7 @@
 """PPU regression for presorted BF16 source blocks and physical page mapping."""
 
+import sys
+
 import pytest
 import torch
 
@@ -66,3 +68,7 @@ def test_presorted_blocks_and_page_mapping(page_size):
             maxima[ids.long()].sort().values,
             maxima[old[row, :count].long()].sort().values,
         )
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

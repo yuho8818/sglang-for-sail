@@ -197,6 +197,24 @@ def _run_prepare_then_finalize(
 
 
 class TestLightPerf(unittest.TestCase):
+    def test_policy_cannot_override_recipe_server_args(self):
+        path = DEFAULT_POLICY_ROOT / "models/glm-5.3.yaml"
+        for level in ("tier", "case"):
+            with self.subTest(level=level):
+                policy = _load_yaml(path)
+                tier = policy["tiers"]["light_perf"]
+                settings = tier if level == "tier" else tier["cases"][0]
+                settings["benchmark"] = {"args": ["--mem-fraction-static", "0.5"]}
+                with self.assertRaisesRegex(
+                    ValidationError,
+                    r"tiers\.light_perf"
+                    + (r"\.cases\[0\]" if level == "case" else "")
+                    + r": unknown key\(s\): benchmark",
+                ):
+                    validate_policy_structure(
+                        policy, context=str(path), tier="light_perf"
+                    )
+
     def test_glm_light_perf_uses_single_node_tp8(self):
         self.assertEqual(
             select("light_perf", "glm-5.3"),
@@ -347,7 +365,8 @@ class TestLightPerf(unittest.TestCase):
             (REPO_ROOT / cpu_call["uses"]).read_text(), Loader=yaml.BaseLoader
         )
         cpu_jobs = cpu_workflow["jobs"]
-        self.assertIn("run-ci-cpu-unit", cpu_jobs["cpu-unit-approval"]["with"]["label"])
+        self.assertEqual(set(cpu_workflow["on"]), {"workflow_call"})
+        self.assertEqual(cpu_jobs["cpu-unit-approval"]["with"]["label"], "run-ci-ppu")
         self.assertEqual(
             cpu_jobs["cpu-unit-shard"]["strategy"]["matrix"]["shard"],
             [str(shard) for shard in range(10)],
@@ -358,6 +377,21 @@ class TestLightPerf(unittest.TestCase):
         )
         pr_jobs = pr_workflow["jobs"]
         ppu_call = pr_jobs["ppu-unit-test"]
+        pr_cpu_call = pr_jobs["cpu-unit-test"]
+        self.assertEqual(
+            pr_cpu_call["if"],
+            ppu_call["if"].replace(
+                "needs.ppu-build.result == 'success' && "
+                "needs.ppu-cluster-config.result == 'success' && ",
+                "",
+            ),
+        )
+        self.assertEqual(pr_cpu_call["needs"], ["check-changes", "pr-gate"])
+        self.assertEqual(pr_cpu_call["uses"], cpu_call["uses"])
+        self.assertEqual(pr_cpu_call["with"]["ref"], ppu_call["with"]["ref"])
+        cpu_result = cpu_workflow["on"]["workflow_call"]["outputs"]["result"]["value"]
+        self.assertEqual(cpu_result, "${{ jobs.cpu-unit-finish.outputs.result }}")
+        self.assertIn("cpu-unit-test", pr_jobs["pr-test-ppu-finish"]["needs"])
         self.assertEqual(ppu_call["with"]["tier"], "ppu_unit_test")
         self.assertEqual(
             ppu_call["with"]["wheel_artifact_id"],
@@ -372,22 +406,25 @@ class TestLightPerf(unittest.TestCase):
         )
         self.assertEqual(
             light_perf_call["if"],
-            ppu_call["if"].replace("run_ppu_unit_tests", "run_light_perf"),
+            ppu_call["if"].replace("run_unit_tests", "run_light_perf"),
         )
         pr_dispatch = pr_workflow["on"]["workflow_dispatch"]["inputs"]
         for key in ("type", "default"):
             self.assertEqual(
                 pr_dispatch["run_light_perf"][key],
-                pr_dispatch["run_ppu_unit_tests"][key],
+                pr_dispatch["run_unit_tests"][key],
             )
         finish = pr_jobs["pr-test-ppu-finish"]
         self.assertIn("ppu-light-perf", finish["needs"])
         finish_env = finish["steps"][0]["env"]
         self.assertEqual(
             finish_env["REQUIRE_LIGHT_PERF"],
-            finish_env["REQUIRE_PPU_UNIT"].replace(
-                "run_ppu_unit_tests", "run_light_perf"
+            finish_env["REQUIRE_UNIT_TESTS"].replace(
+                "run_unit_tests", "run_light_perf"
             ),
+        )
+        self.assertEqual(
+            finish_env["CPU_UNIT_RESULT"], "${{ needs.cpu-unit-test.outputs.result }}"
         )
 
     def test_unit_test_summaries_include_only_the_requested_details(self):
@@ -4667,13 +4704,14 @@ class PresetCatalogContractTest(unittest.TestCase):
                     only_when_changed=False,
                 )
 
-    def test_glm53_reference_exemplar_expands_all_variants_and_four_scenarios(self):
+    def test_glm53_reference_exemplar_expands_all_variants_and_presets(self):
         glm_path = REPO_ROOT / "test/ppu/recipes/zai-org/GLM-5.3.yaml"
         entries = iter_recipe_catalog_entries(glm_path)
         self.assertEqual(
             [(e["variant"], e["preset"], e["hardware"]) for e in entries],
             [
                 ("default", None, "zhenwu_m890"),
+                ("default", "light_perf", "zhenwu_m890"),
                 ("default", "prefill", "zhenwu_m890"),
                 ("default", "decode", "zhenwu_m890"),
                 ("default", "decode_ep", "zhenwu_m890"),
@@ -4695,7 +4733,7 @@ class PresetCatalogContractTest(unittest.TestCase):
             parser=_sample_sglang_parser(),
         )
         self.assertTrue(report["parser_checked"])
-        self.assertEqual(report["checked_combinations"], 14)
+        self.assertEqual(report["checked_combinations"], 15)
 
         fp8 = resolve_recipe(glm_path, variant="fp8", preset="decode")
         self.assertEqual(fp8["hardware"], "zhenwu_m890")
@@ -4755,7 +4793,11 @@ class PresetCatalogContractTest(unittest.TestCase):
             [(e["variant"], e["preset"], e["hardware"]) for e in qwen_entries],
             [
                 ("default", None, "zhenwu_m890"),
+                ("default", "light_perf_prefill", "zhenwu_m890"),
+                ("default", "light_perf_decode", "zhenwu_m890"),
                 ("bf16_810e", None, "zhenwu_810e"),
+                ("bf16_810e", "light_perf_prefill", "zhenwu_810e"),
+                ("bf16_810e", "light_perf_decode", "zhenwu_810e"),
             ],
         )
 
