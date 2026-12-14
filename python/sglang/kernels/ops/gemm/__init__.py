@@ -26,6 +26,24 @@ _SM12X = frozenset({CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 9))})
 _SM10X = frozenset({CapabilityRequirement.cuda(min_sm=(10, 0), max_sm=(10, 9))})
 _KDA_PACKAGE = "sglang.kernels.kda_kernels"
 
+register_kernel(
+    KernelSpec(
+        op="gemm.ppu_bf16_lm_head",
+        backend=KernelBackend.DEEPGEMM,
+        target="sglang.kernels.ops.gemm.ppu_bf16_lm_head:try_ppu_bf16_lm_head",
+        capabilities=CUDA_ONLY,  # PPU exposes CUDA; the entry checks is_sail().
+    )
+)
+
+register_kernel(
+    KernelSpec(
+        op="gemm.ppu_dsv41_output_projection",
+        backend=KernelBackend.KDA,
+        target=f"{_KDA_PACKAGE}.ppu_dsv41_output_projection:project",
+        capabilities=CUDA_ONLY,  # PPU-only; guarded by the runtime adapter.
+    )
+)
+
 for _name, _backend in (
     ("linear_bf16_quack", KernelBackend.CUTE_DSL),
     ("linear_bf16_cublaslt", KernelBackend.FLASHINFER),
