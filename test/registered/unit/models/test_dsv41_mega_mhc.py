@@ -30,6 +30,7 @@ MODEL = SRC / "srt/models/deepseek_v4.py"
 MHC = SRC / "srt/models/deepseek_v4_mhc.py"
 BOUNDARY = SRC / "srt/models/deepseek_v4_boundary.py"
 PLATFORM_STAGE = SRC / "srt/models/deepseek_v4_platform_stage.py"
+MEGA_MOE = SRC / "srt/layers/moe/mega_moe.py"
 
 
 def load_nodes(nodes, namespace, filename):
@@ -93,9 +94,17 @@ class Tensor:
         self.ndim = len(shape)
         self.contiguous = contiguous
         self.source = self
+        self.added = []
 
     def is_contiguous(self):
         return self.contiguous
+
+    def data_ptr(self):
+        return 16
+
+    def add_(self, other):
+        self.added.append(other)
+        return self
 
     def unsqueeze(self, dim):
         shape = list(self.shape)
@@ -127,6 +136,7 @@ def adapter_namespace():
             Tensor=Tensor,
             bfloat16="bf16",
             float32="fp32",
+            uint8="u8",
             float8_e4m3fn="fp8",
             empty_like=lambda t, dtype=None: Tensor(
                 t.shape, dtype or t.dtype, t.device
@@ -169,6 +179,7 @@ class MegaMHCFixture:
         self.ns = adapter_namespace()
         self.backend = ModuleType("deep_gemm")
         self.backend.mega_mhc = Mock()
+        self.backend._C = SimpleNamespace()
         self.invariant = ModuleType("sglang.srt.batch_invariant_ops")
         self.invariant.is_batch_invariant_mode_enabled = lambda: False
         modules = patch.dict(
@@ -191,6 +202,74 @@ class MegaMHCFixture:
 
 
 class TestMegaMHCDispatch(MegaMHCFixture, CustomTestCase):
+    def test_256_row_verify_shared_add_requires_opt_in_and_backend_capability(self):
+        gate = self.ns["can_defer_mega_mhc_shared_add"]
+        envs = self.ns["envs"]
+        self.batch.forward_mode.is_extend_without_speculative = lambda: False
+        self.batch.forward_mode.is_target_verify = lambda: True
+        x = Tensor((256, 5120))
+        with envs.SGLANG_OPT_DSV41_MEGA_MHC_DECODE.override(True):
+            self.assertFalse(gate(self.batch, x, 20))
+            with envs.SGLANG_EXPERIMENT_PPU_MHC_SHARED_ADD.override(True):
+                self.assertFalse(gate(self.batch, x, 20))
+                self.backend._C.mega_mhc_supports_shared_expert = True
+                self.ns["_has_mega_mhc_shared_expert"].cache_clear()
+                self.assertTrue(gate(self.batch, x, 20))
+                self.assertFalse(gate(self.batch, x, 10))
+                self.batch.forward_mode.is_target_verify = lambda: False
+                self.assertFalse(gate(self.batch, x, 20))
+                self.ns["_is_sail"] = False
+                self.batch.forward_mode.is_target_verify = lambda: True
+                self.assertFalse(gate(self.batch, x, 20))
+
+    def test_full_m_shared_add_and_routed_mxfp4_capability_gates(self):
+        gate = self.ns["can_defer_mega_mhc_shared_add"]
+        envs = self.ns["envs"]
+        self.backend._C.mega_mhc_supports_shared_expert = True
+        with (
+            envs.SGLANG_EXPERIMENT_PPU_MHC_SHARED_ADD.override(True),
+            envs.SGLANG_OPT_DSV41_MEGA_MHC_DECODE.override(True),
+            envs.SGLANG_OPT_DSV41_MEGA_MHC_PREFILL.override(True),
+        ):
+            # Decode / Draft M=192
+            self.batch.forward_mode.is_extend_without_speculative = lambda: False
+            self.batch.forward_mode.is_decode = lambda: True
+            self.assertTrue(gate(self.batch, Tensor((192, 5120)), 20))
+            # Prefill M=4096 and M=32768
+            self.batch.forward_mode.is_decode = lambda: False
+            self.batch.forward_mode.is_extend_without_speculative = lambda: True
+            self.assertTrue(gate(self.batch, Tensor((4096, 5120)), 20))
+            self.assertTrue(gate(self.batch, Tensor((32768, 5120)), 20))
+            self.assertFalse(gate(self.batch, Tensor((192, 4096)), 20))
+
+        # Routed MXFP4 fusion requires y_fp4/y_fp4_sf binding + prequant_fp4 capability
+        with envs.SGLANG_OPT_DSV41_MEGA_MHC_ROUTED_MXFP4.override(True):
+            self.ns["supports_routed_mxfp4_fusion"].cache_clear()
+            self.assertFalse(self.ns["supports_routed_mxfp4_fusion"]())
+            self.backend.mega_mhc.__doc__ = (
+                "mega_mhc(..., y_fp4: Tensor, y_fp4_sf: Tensor)"
+            )
+            self.backend._C.mega_moe_supports_prequant_fp4 = True
+            self.ns["supports_routed_mxfp4_fusion"].cache_clear()
+            self.assertTrue(self.ns["supports_routed_mxfp4_fusion"]())
+            args = inputs(192)
+            y_fp4 = Tensor((192, 2560), "u8")
+            y_fp4_sf = Tensor((192, 160), "u8")
+            res = self.ns["try_mhc_mega_boundary"](
+                *args,
+                1e-6,
+                1e-6,
+                1e-6,
+                20,
+                shared_expert=Tensor((192, 5120)),
+                y_fp4=y_fp4,
+                y_fp4_sf=y_fp4_sf,
+            )
+        self.assertIsNotNone(res)
+        kw = self.backend.mega_mhc.call_args.kwargs
+        self.assertIs(kw["y_fp4"], y_fp4)
+        self.assertIs(kw["y_fp4_sf"], y_fp4_sf)
+
     def test_sail_sm80_and_newer_and_nvidia_sm10x(self):
         with self.env.override(True):
             for sail, sm, expected in [
@@ -318,6 +397,7 @@ class TestMegaMHCDispatch(MegaMHCFixture, CustomTestCase):
         )
         self.assertIsNone(kw["y_fp8"])
         old = self.ns["mhc_mega_boundary"](*args, 1e-6, 1e-6, 1e-6, 10)
+        self.assertNotIn("shared_expert", self.backend.mega_mhc.call_args.kwargs)
         self.assertEqual(len(old), 3)
         self.assertEqual(old[1].shape, normalized.shape)
         self.assertEqual([t.shape for t in old[2]], [t.shape for t in stats])
@@ -411,6 +491,7 @@ def mhc_namespace(namespace):
         padded_extend_real_tokens=lambda rows, batch: None,
     )
     namespace["PPU_MHC_SHARED_FP8_TAG"] = "_ppu_mhc_shared_token_fp8"
+    load_definitions(MEGA_MOE, ["MhcExpertPair"], namespace)
     return load_definitions(
         MHC,
         [
@@ -485,6 +566,136 @@ class TestMegaMHCState(MegaMHCFixture, CustomTestCase):
             self.next if next_boundary else None,
             self.batch,
         )
+
+    def test_expert_pair_fuses_or_materializes_exactly_once(self):
+        self.backend._C.mega_mhc_supports_shared_expert = True
+        self.cfg = self.cfg._replace(sinkhorn_iters=20)
+        self.hc = self.hc._replace(cfg=self.cfg)
+        self.next = self.next._replace(hc=self.hc)
+        x, shared = inputs(256)[0], Tensor((256, 5120))
+        args = inputs(256)
+        args[0] = self.ns["MhcExpertPair"](x, shared)
+        with self.env.override(True):
+            self.boundary(args)
+            self.assertIs(
+                self.backend.mega_mhc.call_args.kwargs["shared_expert"], shared
+            )
+            self.assertEqual(x.added, [])
+            self.backend.mega_mhc.reset_mock()
+            self.boundary(args, next_boundary=False)
+            self.assertEqual(x.added, [shared])
+            self.backend.mega_mhc.assert_not_called()
+
+    def test_legacy_256_capability_does_not_fuse_shared_add(self):
+        self.backend._C.mega_mhc_supports_shared_expert_256 = True
+        self.cfg = self.cfg._replace(sinkhorn_iters=20)
+        self.hc = self.hc._replace(cfg=self.cfg)
+        self.next = self.next._replace(hc=self.hc)
+        self.batch.forward_mode.is_extend_without_speculative = lambda: False
+        self.batch.forward_mode.is_target_verify = lambda: True
+        args = inputs(256)
+        x, shared = args[0], Tensor((256, 5120))
+        args[0] = self.ns["MhcExpertPair"](x, shared)
+        with (
+            self.ns["envs"].SGLANG_OPT_DSV41_MEGA_MHC_DECODE.override(True),
+            self.ns["envs"].SGLANG_EXPERIMENT_PPU_MHC_SHARED_ADD.override(True),
+        ):
+            self.assertFalse(
+                self.ns["can_defer_mega_mhc_shared_add"](self.batch, x, 20)
+            )
+            self.boundary(args)
+        self.assertEqual(x.added, [shared])
+        self.backend.mega_mhc.assert_not_called()
+
+    def test_routed_mxfp4_boundary_tags_normalized_rows_only_when_unpadded(self):
+        self.backend.mega_mhc.__doc__ = (
+            "mega_mhc(..., y_fp4: Tensor, y_fp4_sf: Tensor, y_token_sf: Tensor)"
+        )
+        self.backend._C.mega_moe_supports_prequant_fp4 = True
+        self.ns["supports_routed_mxfp4_fusion"].cache_clear()
+        self.ns["_supports_token_fp8_binding"].cache_clear()
+        self.cfg = self.cfg._replace(sinkhorn_iters=20)
+        self.hc = self.hc._replace(cfg=self.cfg)
+        buf = object()
+        y_fp4 = Tensor((192, 2560), "u8")
+        y_fp4_sf = Tensor((192, 160), "u8")
+        self.next = self.next._replace(
+            hc=self.hc,
+            accepts_shared_token_fp8=True,
+            ppu_routed_mxfp4_target=lambda rows, dev: (buf, y_fp4, y_fp4_sf),
+        )
+        with (
+            self.env.override(True),
+            self.ns["envs"].SGLANG_OPT_DSV41_MEGA_MHC_ROUTED_MXFP4.override(True),
+            self.ns["envs"].SGLANG_OPT_DSV41_MEGA_MHC_TOKEN_FP8.override(True),
+        ):
+            state = self.boundary(inputs(192))
+            self.assertEqual(
+                getattr(state.input.rows, "_ppu_mhc_routed_mxfp4", None),
+                (buf, 192, y_fp4_sf),
+            )
+            self.assertNotIn("y_token_sf", self.backend.mega_mhc.call_args.kwargs)
+            self.backend.mega_mhc.reset_mock()
+            with patch.dict(self.ns, padded_extend_real_tokens=lambda rows, batch: 128):
+                state_padded = self.boundary(inputs(192))
+            self.assertIsNone(
+                getattr(state_padded.input.rows, "_ppu_mhc_routed_mxfp4", None)
+            )
+            self.assertNotIn("y_fp4", self.backend.mega_mhc.call_args.kwargs)
+            self.assertNotIn("y_token_sf", self.backend.mega_mhc.call_args.kwargs)
+
+            self.next = self.next._replace(
+                ppu_routed_mxfp4_target=lambda rows, dev: None,
+            )
+            self.backend.mega_mhc.reset_mock()
+            state = self.boundary(inputs(192))
+            self.assertIsNotNone(getattr(state.input.rows, "_ppu_mhc_shared_token_fp8"))
+            self.assertIn("y_token_sf", self.backend.mega_mhc.call_args.kwargs)
+            self.assertNotIn("y_fp4", self.backend.mega_mhc.call_args.kwargs)
+
+    def test_transport_preserves_split_only_with_unchanged_local_rows(self):
+        def init(transport, layer, hidden_states, batch, *args, **kwargs):
+            transport.input = hidden_states
+            transport.mlp_reduce_scatter = False
+            transport.do_shared_local = False
+            transport._use_cp = kwargs["use_cp"]
+            transport._use_tp_moe_gather = kwargs["moe_gather"]
+            transport._use_tp_attn_a2a_scatter = kwargs["attn_scatter"]
+
+        ns = {
+            "MoeRowTransport": type("MoeRowTransport", (), {"__init__": init}),
+            "MhcExpertPair": self.ns["MhcExpertPair"],
+            "TokenAxis": SimpleNamespace(ATTN_CP="cp", ATTN_DP="dp", ATTN_TP="tp"),
+            "get_moe_a2a_backend": lambda: SimpleNamespace(
+                is_none=lambda: False, is_megamoe=lambda: True
+            ),
+            "can_defer_mega_mhc_shared_add": lambda *args: True,
+        }
+        transport_type = load_definitions(BOUNDARY, ["MoeTransport"], ns)[
+            "MoeTransport"
+        ]
+        local = SimpleNamespace(sharded=frozenset({"dp"}))
+        gathered = SimpleNamespace(sharded=frozenset())
+        rows = SimpleNamespace(
+            source=local, compute=local, returned=local, group=None, decode_group=None
+        )
+        call = SimpleNamespace(
+            input_ids=None, input_ids_global=None, allow_cross_layer_fusion=True
+        )
+        layer = SimpleNamespace(
+            mlp=object(),
+            config=SimpleNamespace(model_type="deepseek_v41"),
+            boundary_mhc_fusions=False,
+            boundary_pre_from_prev=True,
+            hc_cfg=SimpleNamespace(sinkhorn_iters=20),
+        )
+        x, shared = Tensor((256, 5120)), Tensor((256, 5120))
+        pair = self.ns["MhcExpertPair"](x, shared)
+        transport = transport_type(layer, x, self.batch, call, rows)
+        self.assertTrue(transport.defer_mhc_add)
+        self.assertIs(transport.return_output(pair), pair)
+        rows.compute = gathered
+        self.assertFalse(transport_type(layer, x, self.batch, call, rows).defer_mhc_add)
 
     def test_precomputed_stats_join_deferred_stream(self):
         args = inputs()
