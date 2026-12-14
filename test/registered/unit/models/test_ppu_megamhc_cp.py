@@ -49,6 +49,7 @@ class TestPpuMegaMhcCp(CustomTestCase):
             "post": lambda *args: "fallback",
             "HcState": lambda *values: values,
             "HcNormed": lambda value: value,
+            "MhcExpertPair": type("MhcExpertPair", (), {}),
             "get_parallel": unexpected_branch("Blackwell configuration"),
             "fused_mxfp8_rows": unexpected_branch("MXFP8 eligibility"),
             "empty_deepgemm_mxfp8_pair": unexpected_branch("MXFP8 allocation"),
@@ -74,6 +75,9 @@ class TestPpuMegaMhcCp(CustomTestCase):
             ),
             accepts_mxfp8_deepgemm=False,
             mega_moe_input=None,
+            ppu_routed_mxfp4_target=None,
+            accepts_token_fp8=False,
+            accepts_shared_token_fp8=False,
         )
         for mode, cp, ppu, sp, rows, eligible, post_fused in (
             ("extend", True, True, False, 128, True, True),

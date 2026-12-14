@@ -49,6 +49,7 @@ from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.graph_utils import padded_extend_real_tokens
 from sglang.srt.layers.layernorm import RMSNorm
+from sglang.srt.layers.moe.mega_moe import MhcExpertPair
 from sglang.srt.layers.quantization.mxfp8_input import (
     Mxfp8SwizzledInput,
     deepgemm_mxfp8_linear_input,
@@ -294,6 +295,7 @@ class HcNextBoundary(NamedTuple):
     extend: bool = False
     accepts_token_fp8: bool = False
     accepts_shared_token_fp8: bool = False
+    ppu_routed_mxfp4_target: Optional[Callable[[int, torch.device], Any]] = None
 
 
 def is_local_extend(forward_batch: Optional[ForwardBatch]) -> bool:
@@ -352,6 +354,21 @@ def accepts_shared_token_fp8(layer) -> bool:
     return True
 
 
+def ppu_routed_mxfp4_target_of(layer) -> Optional[Callable[[int, torch.device], Any]]:
+    if not get_platform().is_sail:
+        return None
+    mlp = getattr(layer, "mlp", None)
+    if mlp is None or not hasattr(mlp, "experts"):
+        return None
+    from sglang.srt.layers.moe import get_moe_a2a_backend
+
+    if get_parallel().attn_tp_size > 1 and not get_moe_a2a_backend().is_none():
+        return None
+    from sglang.srt.layers.moe.mega_moe import ppu_mega_moe_mxfp4_target
+
+    return partial(ppu_mega_moe_mxfp4_target, mlp)
+
+
 def make_boundary(
     norm: RMSNorm,
     *,
@@ -362,6 +379,7 @@ def make_boundary(
     extend: bool = False,
     accepts_token_fp8: bool = False,
     accepts_shared_token_fp8: bool = False,
+    ppu_routed_mxfp4_target: Optional[Callable[[int, torch.device], Any]] = None,
 ) -> HcNextBoundary:
     """Can this hyper-connection's norm fold into the previous post, and does its
     sublayer take a pre-quantized input."""
@@ -382,6 +400,7 @@ def make_boundary(
         extend=extend,
         accepts_token_fp8=accepts_token_fp8,
         accepts_shared_token_fp8=accepts_shared_token_fp8,
+        ppu_routed_mxfp4_target=ppu_routed_mxfp4_target,
     )
 
 
@@ -847,7 +866,7 @@ def _can_use_decode_post_combine(cfg: HcConfig, rows: int) -> bool:
 
 def _post_fusion(
     hc: HcSubLayer,
-    y: torch.Tensor,
+    y: Union[torch.Tensor, MhcExpertPair],
     residual: torch.Tensor,
     coefficients: HcTriplet,
     next: Optional[HcNextBoundary],
@@ -858,6 +877,9 @@ def _post_fusion(
     combine computes itself."""
     cfg = hc.cfg
     pre, post_mix, comb = coefficients
+    shared = None
+    if isinstance(y, MhcExpertPair):
+        y, shared = y
     if (
         next is not None
         and next.norm_fusable
@@ -879,6 +901,8 @@ def _post_fusion(
     ):
         next_hc = next.hc
         y_fp8 = y_sf = y_token_sf = moe_input = None
+        routed_mxfp4 = None
+        y_fp4 = y_fp4_sf = None
         if next.accepts_mxfp8_deepgemm and fused_mxfp8_rows(y.shape[0]):
             y_fp8, y_sf = empty_deepgemm_mxfp8_pair(
                 *y.shape,
@@ -888,7 +912,18 @@ def _post_fusion(
         elif next.mega_moe_input is not None:
             moe_input = next.mega_moe_input(y)
         if (
+            next.ppu_routed_mxfp4_target is not None
+            and y_fp8 is None
+            and moe_input is None
+            and padded_extend_real_tokens(y.shape[0], forward_batch) is None
+        ):
+            routed_mxfp4 = next.ppu_routed_mxfp4_target(y.shape[0], y.device)
+            if routed_mxfp4 is not None:
+                _, y_fp4, y_fp4_sf = routed_mxfp4
+        # Current shifted plans accept either the MXFP4 or FP8 output contract.
+        if (
             y_fp8 is None
+            and y_fp4 is None
             and moe_input is None
             and (next.accepts_token_fp8 or next.accepts_shared_token_fp8)
             and can_use_mega_mhc_token_fp8(forward_batch, y.shape[0])
@@ -918,9 +953,18 @@ def _post_fusion(
             y_gemm_sf=y_sf,
             moe_input=None if moe_input is None else moe_input.views(),
             y_token_sf=y_token_sf,
+            shared_expert=shared,
+            y_fp4=y_fp4,
+            y_fp4_sf=y_fp4_sf,
         )
         if result is not None:
             updated, normalized, stats = result
+            if routed_mxfp4 is not None:
+                setattr(
+                    normalized,
+                    "_ppu_mhc_routed_mxfp4",
+                    (routed_mxfp4[0], y.shape[0], y_fp4_sf),
+                )
             # Pre belongs to this post; input/stats belong to the next rows.
             # Existing take_rows/with_residual/release own their lifecycle.
             if y_fp8 is not None:
@@ -941,6 +985,8 @@ def _post_fusion(
             if moe_input is not None:
                 moe_input.mark(normalized)
             return HcState(updated, pre, HcNormed(normalized), stats)
+    if shared is not None:
+        y.add_(shared)
     if (
         next is not None
         and next.norm_fusable
@@ -1038,7 +1084,7 @@ def run_attn_post(
 
 def run_moe_post(
     hc: HcSubLayer,
-    out: Union[torch.Tensor, MoEOutput],
+    out: Union[torch.Tensor, MoEOutput, MhcExpertPair],
     residual: torch.Tensor,
     *,
     stats_stream: Optional[torch.cuda.Stream],
