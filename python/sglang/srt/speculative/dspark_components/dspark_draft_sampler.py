@@ -7,6 +7,7 @@ from typing import Optional
 
 import torch
 
+from sglang.kernels.ops.speculative.dspark.compact_draft import CompactDraftProbs
 from sglang.kernels.ops.speculative.dspark.markov_walk import MAX_BS, MarkovWalker
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.binding import megakernel_draft_sampler
@@ -56,6 +57,10 @@ class DsparkDraftSampler:
         out=None,
         acceptance_estimator: Optional[OnlineAcceptanceEstimator] = None,
         markov_walker: Optional[MarkovWalker] = None,
+        force_topk: int = 0,
+        preselect_topk: bool = False,
+        compact_draft_probs: bool = False,
+        verify_ids_out: Optional[torch.Tensor] = None,
     ):
         self.model = model
         self.markov_head = model.markov_head
@@ -88,9 +93,15 @@ class DsparkDraftSampler:
         # graph tail, so the step skips its eager concat (SGLANG_OPT_DSV41_DSPARK_MID_FOLD).
         self.verify_ids: Optional[torch.Tensor] = None
         if envs.SGLANG_OPT_DSV41_DSPARK_MID_FOLD.get():
-            self.verify_ids = torch.empty(
-                (self.max_bs, self.gamma + 1), dtype=torch.int64, device=device
-            )
+            if verify_ids_out is not None:
+                assert verify_ids_out.shape == (self.max_bs, self.gamma + 1)
+                assert verify_ids_out.dtype == torch.int64
+                assert verify_ids_out.is_contiguous()
+                self.verify_ids = verify_ids_out
+            else:
+                self.verify_ids = torch.empty(
+                    (self.max_bs, self.gamma + 1), dtype=torch.int64, device=device
+                )
         confidence_head = model.confidence_head
         self.acceptance_estimator = acceptance_estimator
         self.acceptance_features_out: Optional[torch.Tensor] = None
@@ -113,6 +124,18 @@ class DsparkDraftSampler:
             )
         self.greedy_draft = greedy_draft
         self.sharded_accept = sharded_accept
+        self._force_topk = force_topk
+        self._preselect_topk = preselect_topk
+        self.compact_probs = (
+            CompactDraftProbs.empty(
+                self.max_bs,
+                self.gamma,
+                min(force_topk, self.markov_head.vocab_size),
+                device,
+            )
+            if compact_draft_probs
+            else None
+        )
         self._noise = noise
         self._tp_sync = tp_sync
         # Staged before each replay.
@@ -121,6 +144,16 @@ class DsparkDraftSampler:
             greedy_mask=torch.ones((self.max_bs,), dtype=torch.bool, device=device),
             step_temperatures=torch.zeros(
                 (self.max_bs,), dtype=torch.float32, device=device
+            ),
+            top_ks=(
+                torch.ones(self.max_bs, dtype=torch.int32, device=device)
+                if force_topk
+                else None
+            ),
+            top_ps=(
+                torch.ones(self.max_bs, dtype=torch.float32, device=device)
+                if force_topk
+                else None
             ),
         )
         # [max_bs, gamma, vocab] step logits for sampling accept. The stock path
@@ -144,12 +177,12 @@ class DsparkDraftSampler:
                 dtype=self.markov_head.step_logits_dtype(torch.bfloat16),
                 device=self.out.device,
             ),
-            specialize=acceptance_estimator is None,
+            specialize=acceptance_estimator is None and not force_topk,
         )
         self._draft_strategy = bound_strategy.strategy
         self.step_logits = bound_strategy.step_logits
         self._markov_walker = markov_walker
-        # With the int8 walker: step temperatures are 0 from this row on.
+        # With the int8 walker or TopK path: step temperatures are 0 from this row on.
         self._staged_bs = 0
         if markov_walker is not None:
             self._init_markov_walker(markov_walker)
@@ -191,11 +224,15 @@ class DsparkDraftSampler:
     def stage_sampling_params(self, *, bs: int, sampling_info) -> None:
         """Must run before the draft graph replay that reads these buffers."""
         resolve_draft_params(sampling_info=sampling_info, bs=bs, out=self.params)
-        if self._markov_walker is not None:
-            # The graph walks the padded bucket but staging writes [:bs]; the int8
-            # kernel would sample a stale T > 0 padding row for nothing.
+        if self._markov_walker is not None or self._force_topk:
+            # The graph walks the padded bucket, but staging writes only [:bs].
+            # Clear stale sampling parameters when the live batch shrinks.
             if self._staged_bs > bs:
                 self.params.step_temperatures[bs : self._staged_bs].zero_()
+                if self.params.top_ks is not None:
+                    self.params.top_ks[bs : self._staged_bs].fill_(1)
+                if self.params.top_ps is not None:
+                    self.params.top_ps[bs : self._staged_bs].fill_(1)
             self._staged_bs = bs
 
     def __call__(self, hidden_states, input_ids):
@@ -291,14 +328,19 @@ class DsparkDraftSampler:
     def _markov_block(self, model_hidden, sample_hidden, anchor, bs: int):
         first_bias = None
         stream = self._anchor_w2_stream
-        if bs == 64 and stream is not None and self._markov_walker is None:
+        if (
+            bs == 64
+            and stream is not None
+            and self._markov_walker is None
+            and not self._preselect_topk
+        ):
             # V4.1 determines the first W2 bias from the anchor alone.
             current = torch.cuda.current_stream()
             stream.wait_stream(current)
             anchor.record_stream(stream)
             with torch.cuda.stream(stream):
                 first_bias, _ = self.markov_head.step_bias(
-                    anchor.long(), hidden_states=None, state=None
+                    anchor, hidden_states=None, state=None
                 )
         base_logits, confidence_features = self.model.compute_base_logits(model_hidden)
         if first_bias is not None:
@@ -319,7 +361,13 @@ class DsparkDraftSampler:
             draft_tokens = self._tp_sync.sync(SpecTpSyncSite.DSPARK_DRAFT, draft_tokens)
             return draft_tokens, confidence_features
         cached_bias = None
-        if self._w2_row_cache_enabled and bs == 64 and self.gamma == 3 and self._markov_walker is None:
+        if (
+            self._w2_row_cache_enabled
+            and bs == 64
+            and self.gamma == 3
+            and self._markov_walker is None
+            and not self._force_topk
+        ):
             cached_bias = self._get_w2_cache(anchor.device)
         draft_tokens, _ = draft_markov_block(
             markov_head=self.markov_head,
@@ -330,12 +378,19 @@ class DsparkDraftSampler:
             noise=self._noise,
             tp_sync=self._tp_sync,
             logits_out=None
-            if self.greedy_draft
+            if self.greedy_draft or self.compact_probs is not None
             else self._step_logits(base_logits)[:bs],
             greedy_draft=self.greedy_draft,
             sharded_accept=self.sharded_accept,
+            force_topk=self._force_topk,
+            preselect_topk=self._preselect_topk,
             first_bias=first_bias,
             cached_bias=cached_bias,
+            top_ks=None if self.params.top_ks is None else self.params.top_ks[:bs],
+            top_ps=None if self.params.top_ps is None else self.params.top_ps[:bs],
+            compact_out=None
+            if self.compact_probs is None
+            else self.compact_probs.take(slice(bs)),
         )
         self.out[: draft_tokens.numel()].copy_(draft_tokens.reshape(-1))
         return draft_tokens, confidence_features
@@ -361,6 +416,10 @@ def maybe_build_draft_sampler(
     sharded_accept: bool = False,
     out=None,
     acceptance_estimator: Optional[OnlineAcceptanceEstimator] = None,
+    force_topk: int = 0,
+    preselect_topk: bool = False,
+    compact_draft_probs: bool = False,
+    verify_ids_out: Optional[torch.Tensor] = None,
 ) -> Optional[DsparkDraftSampler]:
     """Build the graph-folded draft sampler, or None (reason logged) when the
     proposal must stay eager."""
@@ -398,6 +457,10 @@ def maybe_build_draft_sampler(
         out=out,
         acceptance_estimator=acceptance_estimator,
         markov_walker=markov_walker,
+        force_topk=force_topk,
+        preselect_topk=preselect_topk,
+        compact_draft_probs=compact_draft_probs,
+        verify_ids_out=verify_ids_out,
     )
     if tp_rank == 0:
         logger.info(
