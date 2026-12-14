@@ -93,6 +93,7 @@ jobs:
               - "python/sglang/kernels/jit/utils/compile/sailify.py"
               - "python/sglang/kernels/ops/attention/dsa/tilelang_kernel.py"
               - "python/sglang/kernels/ops/communication/engram_gather_peer.py"
+              - "python/sglang/kernels/ops/layernorm/mhc.py"
               - "test/registered/core/test_basic_sanity_eagle3.py"
               - "test/registered/core/test_basic_sanity_dflash.py"
               - "test/registered/core/test_basic_sanity.py"
@@ -103,6 +104,7 @@ jobs:
               - "test/registered/kernels/ops/attention/test_minimax_m3_msa_ppu_page_table_tail.py"
               - "test/registered/kernels/ops/activation/test_silu_and_mul_masked_post_per_token_quant_fp8.py"
               - "test/registered/kernels/ops/communication/test_engram_gather_peer.py"
+              - "test/registered/kernels/ops/layernorm/test_ppu_mhc_stats_specialization.py"
 
   pr-gate:
     name: pr-gate
