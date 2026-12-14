@@ -90,7 +90,7 @@ def test_sparse_candidates_keep_release_fallback_when_block_topk_is_disabled():
         ["_select_decode_candidates"],
         {
             "supports_sail_block_topk": supports,
-            "topk_transform_sparse": fallback,
+            "_run_sparse_topk": fallback,
             "CANDIDATE_BLOCK_SIZE": 8,
         },
     )
