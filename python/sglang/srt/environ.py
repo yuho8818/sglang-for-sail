@@ -611,6 +611,8 @@ class Envs:
     SGLANG_DSPARK_SIMULATE_FOLD = EnvBool(False)
     SGLANG_SIMULATE_UNIFORM_EXPERTS = EnvBool(False)
     SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS = EnvBool(False)
+    # Benchmark-only DeepInfer-style random physical routing inside PPU MegaGate.
+    SGLANG_SIMULATE_MEGAGATE_RANDOM_EXPERTS = EnvBool(False)
 
     # ===================================================================
     # DSpark speculative decoding
@@ -2242,6 +2244,8 @@ class Envs:
     SGLANG_OPT_DSV41_MEGA_MHC_PREFILL = EnvBool(_default_sail)
     # Also fuse the MegaMHC boundary in decode and target-verify batches (SAIL default).
     SGLANG_OPT_DSV41_MEGA_MHC_DECODE = EnvBool(_default_sail)
+    SGLANG_OPT_PPU_DSV41_BF16_LM_HEAD = EnvBool(False)
+    SGLANG_OPT_PPU_DSV41_FUSED_OUTPUT_PROJECTION = EnvBool(False)
     SGLANG_OPT_USE_TILELANG_MHC_PRE = EnvBool(True)
     SGLANG_OPT_USE_TILELANG_MHC_POST = EnvBool(True)
     SGLANG_OPT_USE_FLASHINFER_MHC = EnvBool(False)
