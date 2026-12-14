@@ -15,7 +15,12 @@ from sglang.srt.layers.attention.deepseek_v4_backend import (
 )
 from sglang.srt.layers.dp_attention import get_eager_max_batch_size
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
-from sglang.srt.runtime_context import get_disagg, get_exec, max_prefill_buffer_tokens
+from sglang.srt.runtime_context import (
+    get_disagg,
+    get_exec,
+    get_platform,
+    max_prefill_buffer_tokens,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -373,10 +378,14 @@ class DeepseekV4MegaAttnBackend(DeepseekV4AttnBackend):
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         from sglang.kernels.ops.attention import flash_mla_interface
 
-        if self.native_fp8:
-            # The existing prefill gather preserves prefix/CP/SWA addressing.
-            # Uniform E4M3 rows round-trip through BF16 exactly; the cast does
-            # not add another quantization step to the persistent KV values.
+        native_fp8 = (
+            self.native_fp8
+            and get_platform().is_sail
+            and q.shape[1] in (64, 128)
+            and indices.shape[-1] <= 2176
+        )
+        if native_fp8 and not flash_mla_interface.supports_native_fp8_prefill():
+            # Older FlashMLA wheels only expose native FP8 through decode.
             native_kv = kv.to(torch.float8_e4m3fn).reshape(-1, 1, 1, HEAD_DIM)
             data, scale, _ = flash_mla_interface.flash_mla_mega_decode(
                 q,
@@ -389,24 +398,24 @@ class DeepseekV4MegaAttnBackend(DeepseekV4AttnBackend):
                 topk_length=topk_length,
                 use_fp8_compute=True,
             )
-            if not getattr(self, "_native_fp8_prefill_logged", False):
-                logger.info(
-                    "DSV41_NATIVE_FP8_MEGA_PREFILL_HIT q=%s kv_rows=%d scale=1",
-                    tuple(q.shape),
-                    native_kv.shape[0],
-                )
-                self._native_fp8_prefill_logged = True
-            return data, scale
-
-        data, scale, _, _ = flash_mla_interface.flash_mla_mega_prefill(
-            q,
-            kv,
-            indices,
-            positions,
-            cos_sin_cache,
-            self.softmax_scale,
-            attn_sink=attn_sink,
-            topk_length=topk_length,
-            use_legacy=not self._swa_interleaved,
-        )
+        else:
+            data, scale, _, _ = flash_mla_interface.flash_mla_mega_prefill(
+                q,
+                kv,
+                indices,
+                positions,
+                cos_sin_cache,
+                self.softmax_scale,
+                attn_sink=attn_sink,
+                topk_length=topk_length,
+                use_legacy=not self._swa_interleaved,
+                fp8_compute=native_fp8,
+            )
+        if native_fp8 and not getattr(self, "_native_fp8_prefill_logged", False):
+            logger.info(
+                "DSV41_NATIVE_FP8_MEGA_PREFILL_HIT q=%s kv_rows=%d scale=1",
+                tuple(q.shape),
+                kv.shape[0],
+            )
+            self._native_fp8_prefill_logged = True
         return data, scale
