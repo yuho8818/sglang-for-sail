@@ -34,6 +34,116 @@ def _fake_flash_mla(calls):
 
 
 class TestPpuFlashMlaWrapper(unittest.TestCase):
+    def _call_prefill(self, kv, **kwargs):
+        return wrapper.flash_mla_mega_prefill(
+            q=torch.zeros((2, 64, 512), dtype=torch.bfloat16),
+            kv=kv,
+            indices=torch.zeros((2, 1, 128), dtype=torch.int32),
+            positions=torch.arange(2, dtype=torch.int32),
+            cos_sin_cache=torch.zeros((2, 64)),
+            softmax_scale=512**-0.5,
+            **kwargs,
+        )
+
+    def test_mega_prefill_default_preserves_bf16_and_old_signature(self):
+        kv = torch.zeros((4, 1, 512), dtype=torch.bfloat16)
+        with mock.patch.object(wrapper, "_load_mega") as load:
+            self._call_prefill(kv)
+        params = load.return_value.prefill.call_args.kwargs
+        self.assertIs(params["kv"], kv)
+        self.assertNotIn("use_fp8_compute", params)
+        self.assertNotIn("use_legacy", params)
+
+    def test_mega_prefill_native_fp8_accepts_both_gather_formats(self):
+        kv = torch.randn((4, 1, 512), dtype=torch.bfloat16)
+        raw = kv.to(torch.float8_e4m3fn)
+        for pool in (kv, raw):
+            with (
+                self.subTest(dtype=pool.dtype),
+                mock.patch.object(wrapper, "_load_mega") as load,
+            ):
+                mega = load.return_value
+                mega.NATIVE_FP8_PREFILL = True
+                result = self._call_prefill(pool, fp8_compute=True)
+                self.assertIs(result, mega.prefill.return_value)
+                params = mega.prefill.call_args.kwargs
+                self.assertTrue(params["use_fp8_compute"])
+                self.assertNotIn("use_legacy", params)
+                self.assertEqual(params["kv"].dtype, torch.float8_e4m3fn)
+                self.assertTrue(torch.equal(params["kv"].float(), raw.float()))
+                if pool is raw:
+                    self.assertIs(params["kv"], raw)
+                self.assertEqual(params["indices"].shape, (2, 1, 128))
+                self.assertEqual(params["num_per_channels"], 4096)
+
+    def test_mega_prefill_rejects_missing_fp8_entry_point(self):
+        with (
+            mock.patch.object(wrapper, "_load_mega", return_value=SimpleNamespace()),
+            self.assertRaisesRegex(RuntimeError, "Native FP8 prefill"),
+        ):
+            self._call_prefill(torch.zeros((4, 1, 512)), fp8_compute=True)
+
+    def test_mega_prefill_backend_dispatch(self):
+        from sglang.kernels.ops import attention
+        from sglang.srt.layers.attention import deepseek_v4_mega_backend as backend
+
+        cls = backend.DeepseekV4MegaAttnBackend
+        state = cls.__new__(cls)
+        state.softmax_scale = 512**-0.5
+        state._swa_interleaved = True
+        kv = torch.zeros((4, 1, 512), dtype=torch.bfloat16)
+        for enabled, sail, supported, heads, width, expected in (
+            (False, True, True, 64, 640, "bf16"),
+            (True, False, True, 64, 640, "bf16"),
+            (True, True, False, 64, 640, "decode"),
+            (True, True, True, 8, 128, "bf16"),
+            (True, True, True, 64, 2177, "bf16"),
+            (True, True, True, 64, 640, "fp8"),
+            (True, True, True, 128, 2176, "fp8"),
+        ):
+            with (
+                self.subTest(
+                    enabled=enabled,
+                    sail=sail,
+                    supported=supported,
+                    heads=heads,
+                    width=width,
+                ),
+                backend.envs.SGLANG_OPT_DSV41_MEGA_FP8.override(enabled),
+                mock.patch.object(
+                    backend, "get_platform", return_value=SimpleNamespace(is_sail=sail)
+                ),
+                mock.patch.object(attention, "flash_mla_interface", create=True) as api,
+            ):
+                api.supports_native_fp8_prefill.return_value = supported
+                api.flash_mla_mega_prefill.return_value = (1, 2, 3, 4)
+                api.flash_mla_mega_decode.return_value = (1, 2, 3)
+                indices = torch.zeros((2, 1, width), dtype=torch.int32)
+                result = state._forward_mega_prefill(
+                    q=torch.zeros((2, heads, 512), dtype=torch.bfloat16),
+                    kv=kv,
+                    indices=indices,
+                    positions=torch.arange(2, dtype=torch.int32),
+                    cos_sin_cache=torch.zeros((2, 64)),
+                    attn_sink=torch.zeros(heads),
+                    topk_length=torch.full((2,), width, dtype=torch.int32),
+                )
+                self.assertEqual(result, (1, 2))
+                if expected == "decode":
+                    api.flash_mla_mega_prefill.assert_not_called()
+                    api.flash_mla_mega_decode.assert_called_once()
+                    call = api.flash_mla_mega_decode.call_args
+                    self.assertTrue(call.kwargs["use_fp8_compute"])
+                    self.assertEqual(call.args[1].dtype, torch.float8_e4m3fn)
+                    self.assertEqual(call.args[1].shape, (4, 1, 1, 512))
+                    self.assertEqual(call.args[2].shape, (2, width))
+                    continue
+                call = api.flash_mla_mega_prefill.call_args
+                self.assertIs(call.kwargs["fp8_compute"], expected == "fp8")
+                self.assertIs(call.args[1], kv)
+                self.assertIs(call.args[2], indices)
+                api.flash_mla_mega_decode.assert_not_called()
+
     def test_has_no_legacy_only_guard(self):
         self.assertFalse(hasattr(wrapper, "_require_legacy_kernels"))
 
