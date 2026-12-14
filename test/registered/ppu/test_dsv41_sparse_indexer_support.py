@@ -638,7 +638,7 @@ class TestDSV41SparseIndexerSupport(unittest.TestCase):
             "quantize_index_q": Mock(),
             "get_index_k_cache": get_cache,
             "_prefill_table_logits": prefill_logits,
-            "topk_transform_sparse": topk_sparse,
+            "_captured_sparse_topk": topk_sparse,
             "torch": MagicMock(),
         }
         tree = ast.parse(sparse_path.read_text())
@@ -694,7 +694,14 @@ class TestDSV41SparseIndexerSupport(unittest.TestCase):
         prefill_logits.assert_called_once_with(
             published, q_int8, None, folded_w, k_cache
         )
-        self.assertEqual(topk_sparse.call_count, 2)
+        topk_sparse.assert_called_once_with(
+            prefill_logits.return_value,
+            published.valid_lens,
+            published.blocks,
+            published.phys_blocks,
+            out_raw.__getitem__.return_value,
+            out_page.__getitem__.return_value,
+        )
 
     def test_int8_torch_prefill_accepts_the_gathered_k_tuple(self):
         """gather_int8_index_k returns (k, scales); the row-chunk budget must not

@@ -218,7 +218,7 @@ class TestCandidateTopkV1(unittest.TestCase):
                     "supports_sail_block_topk": Mock(return_value=fast),
                     "_use_ordered_source_blocks": Mock(return_value=ordered),
                     "_select_decode_candidates": dispatch,
-                    "topk_transform_paged_bf16": paged,
+                    "topk_transform_paged_bf16_dsv41": paged,
                     "candidate_row_lens": Mock(return_value=(nblocks, valid)),
                     "candidate_blocks_presorted": presort,
                     "amax_topk_blocks": select_blocks,
