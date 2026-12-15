@@ -6,6 +6,7 @@ from typing import Optional
 
 import msgspec
 import torch
+
 from sglang.kernels.ops.embeddings.engram_hash import engram_commit_history
 from sglang.kernels.ops.sampling import argmax as sampling_argmax
 from sglang.kernels.ops.speculative.dspark.blockwise_rejection import (
@@ -299,6 +300,7 @@ class TargetVerifyExecutor:
             custom_mask=None,
             capture_hidden_mode=CaptureHiddenMode.FULL,
             ragged_verify_layout=idle_layout,
+            ragged_verify_is_idle=True,
         )
         batch.out_cache_loc = torch.zeros(
             (num_dummy_tokens,), dtype=torch.int64, device=device
@@ -379,7 +381,9 @@ class TargetVerifyExecutor:
         greedy_ids = result.logits_output.verify_greedy_ids
         if stage_armed and greedy_ids is not None:
             result.logits_output.next_token_logits = None
-            return TargetVerifyResult(result.logits_output, result.can_run_cuda_graph, greedy_ids)
+            return TargetVerifyResult(
+                result.logits_output, result.can_run_cuda_graph, greedy_ids
+            )
 
         if sampling_info is not None:
             apply_dflash_verify_logits_adjustments(
@@ -1199,9 +1203,13 @@ def build_accept_outs(
                 seed=simulated_bonus_seed,
             )
         elif simulated_torch_predict is not None:
-            bonus = simulated_torch_predict.index_select(
-                0, _simulated_rows(correct_len, verify_num_draft_tokens)
-            ).to(bonus.dtype).view_as(bonus)
+            bonus = (
+                simulated_torch_predict.index_select(
+                    0, _simulated_rows(correct_len, verify_num_draft_tokens)
+                )
+                .to(bonus.dtype)
+                .view_as(bonus)
+            )
         elif target_logits is not None:
             # The accept's bonus is the real-length row's; take the simulated row's argmax.
             bonus = (

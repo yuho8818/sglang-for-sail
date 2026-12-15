@@ -125,6 +125,65 @@ class TestFullB64Relay(unittest.TestCase):
                 self.assertIsNone(fm._early_bonus_write)
         self.assertTrue(fm.output_tokens_buf.eq(-1).all())
 
+    def test_static_and_compact_publish_use_distinct_relays(self):
+        indices = torch.arange(7, 71)
+        lengths = indices + 256
+        bonus = indices + 1024
+        confidence = torch.full((64, 3), 0.5)
+        for mode in ("static", "compact"):
+            with (
+                self.subTest(mode=mode),
+                ov.envs.SGLANG_RAGGED_VERIFY_MODE.override(mode),
+                ov.envs.SGLANG_EXPERIMENT_PPU_DSPARK_FUSED_RELAY_B64.override(True),
+                mock.patch.object(ov, "is_sail", return_value=True),
+                mock.patch.object(ov, "spec_relay_bypass_enabled", return_value=False),
+                mock.patch.object(
+                    ov,
+                    "get_spec",
+                    return_value=SimpleNamespace(speculative_algorithm="DSPARK"),
+                ),
+                mock.patch.object(
+                    ov, "scatter_seq_lens_and_bonus", wraps=scatter_seq_lens_and_bonus
+                ) as scatter,
+            ):
+                pool = SimpleNamespace(
+                    req_to_token=torch.zeros((192, 1), dtype=torch.int64),
+                    req_generation=torch.arange(192, dtype=torch.int64),
+                )
+                needs_confidence = ov.decide_needs_confidence_relay()
+                fm = ov.FutureMap(
+                    torch.device("cpu"),
+                    SpeculativeAlgorithm.DSPARK,
+                    pool,
+                    needs_cpu_seq_lens=False,
+                    needs_confidence_relay=needs_confidence,
+                )
+                fm.output_tokens_buf.fill_(-1)
+                fm.publish_ready = mock.Mock()
+                fm.publish(
+                    indices,
+                    lengths,
+                    confidence=confidence if needs_confidence else None,
+                    bonus_tokens=bonus,
+                    req_pool_indices_cpu=indices if needs_confidence else None,
+                )
+                torch.testing.assert_close(fm.new_seq_lens_buf[indices], lengths)
+                if mode == "static":
+                    scatter.assert_called_once()
+                    torch.testing.assert_close(fm.output_tokens_buf[indices], bonus)
+                    self.assertFalse(fm.confidence_relay.initialized)
+                else:
+                    self.assertFalse(fm._fused_relay_b64)
+                    scatter.assert_not_called()
+                    self.assertTrue(fm.output_tokens_buf.eq(-1).all())
+                    batch = self._batch(indices)
+                    batch.req_pool_indices = indices
+                    batch.req_pool_indices_cpu = indices
+                    pool.req_generation[indices[0]] += 1
+                    resolved = fm.resolve_confidence_cpu(batch)
+                    torch.testing.assert_close(resolved.confidence, confidence)
+                    torch.testing.assert_close(resolved.generation, indices)
+
 
 class TestSinglePPURelayKernels(unittest.TestCase):
     def test_replay_with_updated_strided_rows(self):
