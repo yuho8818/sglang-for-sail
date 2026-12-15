@@ -1,17 +1,22 @@
 import functools
 import types
 import unittest
+from contextlib import nullcontext
+from unittest.mock import patch
 
 import torch
 
 from sglang.kernels.ops.speculative.dspark.dspark_schedule import (
     schedule_verify_lens_topk_from_survival,
 )
+from sglang.srt.managers.overlap_utils import CONFIDENCE_RELAY_RING_LAG
 from sglang.srt.speculative.dspark_components.dspark_planner import (
     DSparkScheduleConfig,
     HostConfidenceBudgetPlanner,
     VerifyBudgetDecision,
+    choose_shared_verify_graph,
     compute_verify_token_budget,
+    graph_budget_utilities,
     graph_tier_fill_budget,
 )
 from sglang.srt.speculative.dspark_components.dspark_sps import (
@@ -51,6 +56,144 @@ def _additive_table() -> SpsAdditiveCostTable:
         m_probes=[1, 200],
         theta_seconds=[0.0, 0.02],
     )
+
+
+class TestSharedGraphBudget(CustomTestCase):
+    @staticmethod
+    def _table():
+        return SpsAdditiveCostTable(
+            bias_seconds=0.04,
+            bs_probes=[8],
+            alpha_seconds=[0],
+            m_probes=[48, 96],
+            theta_seconds=[0, 0.04],
+            m_axis="graph_tokens",
+        )
+
+    def test_uses_per_graph_capacity_and_joint_utility(self):
+        budgets, tokens = graph_budget_utilities(
+            survival=torch.full((12, 5), 0.5),
+            grid=[48, 96],
+            bs=12,
+            cfg=DSparkScheduleConfig(gamma=5),
+            verify_num_draft_tokens=6,
+        )
+        self.assertEqual(budgets, [36, 60])
+        self.assertEqual(tokens, [30.0, 42.0])
+        args = dict(
+            grid=[48, 96],
+            max_graph_tokens=96,
+            max_bs=8,
+            slots_for_graph=lambda rows: rows,
+            table=self._table(),
+        )
+        self.assertEqual(
+            choose_shared_verify_graph(**args, utilities=[[10, 11], [0, 0]])[0],
+            0,
+        )
+        self.assertEqual(
+            choose_shared_verify_graph(**args, utilities=[[10, 11], [5, 22], [0, 0]])[
+                0
+            ],
+            1,
+        )
+        args["slots_for_graph"] = lambda rows: rows // 12
+        self.assertEqual(
+            choose_shared_verify_graph(**args, utilities=[[10, 11], [0, 0]])[0],
+            1,
+        )
+
+    def test_busy_and_idle_agree_and_new_peer_falls_back(self):
+        from sglang.srt.speculative.dspark_components import dspark_planner as mod
+
+        planner = mod.DSparkVerifyPlanner.__new__(mod.DSparkVerifyPlanner)
+        planner._graph_cost_table = self._table()
+        planner._schedule_cfg = DSparkScheduleConfig(gamma=5)
+        planner.verify_num_draft_tokens = 6
+        runner = _fake_model_runner([48, 96], max_bs=16)
+        graph_runner = runner.decode_cuda_graph_runner
+        graph_runner.attn_backend = types.SimpleNamespace(
+            supports_ragged_verify_graph=True
+        )
+        graph_runner.require_mlp_sync = False
+        graph_runner._ragged_capture_slots = lambda rows: min(rows, 16)
+        runner.req_to_token_pool = types.SimpleNamespace(
+            req_generation=torch.ones(16, dtype=torch.int64)
+        )
+        planner.model_runner = runner
+        host = HostConfidenceBudgetPlanner(
+            sps_table=planner._graph_cost_table,
+            cfg=planner._schedule_cfg,
+            model_runner=runner,
+            relay_lag_steps=CONFIDENCE_RELAY_RING_LAG,
+        )
+        planner._budget_planner = host
+        group = object()
+        batch = types.SimpleNamespace(
+            batch_size=lambda: 12,
+            is_extend_in_batch=False,
+            forward_mode=types.SimpleNamespace(
+                is_idle=lambda: False, is_decode=lambda: True
+            ),
+            spec_info=types.SimpleNamespace(verify_token_budget=None),
+            req_pool_indices_cpu=torch.arange(12),
+        )
+        idle = types.SimpleNamespace(
+            batch_size=lambda: 0,
+            is_extend_in_batch=False,
+            spec_info=None,
+            forward_mode=types.SimpleNamespace(is_idle=lambda: True),
+        )
+        resolved = types.SimpleNamespace(
+            confidence=torch.full((12, 5), 0.8),
+            generation=torch.ones(12, dtype=torch.int64),
+        )
+        future_map = types.SimpleNamespace(resolve_confidence_cpu=lambda _: resolved)
+        busy_row = None
+        peer_row = [0.0, 0.0, 0.0, 0.0, 0.0]
+        gather_count = 0
+
+        def gather(output, local, *, group):
+            nonlocal gather_count, busy_row
+            gather_count += 1
+            if local[0]:
+                busy_row = local.clone()
+                peer = local.new_tensor(peer_row)
+                output.copy_(torch.cat([local, peer]))
+            else:
+                output.copy_(torch.cat([busy_row, local]))
+
+        with (
+            patch.object(
+                mod,
+                "get_parallel",
+                return_value=types.SimpleNamespace(
+                    tp_group=types.SimpleNamespace(cpu_group=group)
+                ),
+            ),
+            patch.object(torch.distributed, "get_world_size", return_value=2),
+            patch.object(mod, "all_gather_single", side_effect=gather),
+        ):
+            planner.prepare_verify_budget(batch, future_map)
+            planner.prepare_verify_budget(idle, future_map)
+            self.assertEqual(batch.global_spec_verify_tier_num_tokens, [48])
+            self.assertEqual(idle.global_spec_verify_tier_num_tokens, [48])
+            self.assertEqual(batch.spec_info.verify_token_budget, 36)
+            self.assertEqual(idle.global_spec_verify_num_reqs, 12)
+            peer_row = [8, -1, 0, 0, 0]
+            planner.prepare_verify_budget(batch, future_map)
+            self.assertIsNone(batch.spec_info.verify_token_budget)
+            self.assertIsNone(batch.global_spec_verify_tier_num_tokens)
+            self.assertEqual(batch.global_spec_verify_num_reqs, 12)
+            peer_row = [0, 0, 0, 0, 0]
+            host.forced_budget_frac = 1.0
+            planner.prepare_verify_budget(batch, future_map)
+            self.assertEqual(batch.spec_info.verify_token_budget, 60)
+            self.assertEqual(batch.global_spec_verify_tier_num_tokens, [72, 0])
+            batch.is_extend_in_batch = True
+            planner.prepare_verify_budget(batch, future_map)
+            self.assertIsNone(batch.global_spec_verify_tier_num_tokens)
+            self.assertEqual(gather_count, 4)
 
 
 def _survival_from_confidence(confidence: torch.Tensor) -> torch.Tensor:
@@ -433,6 +576,173 @@ def _fake_compact_planner(
 
 
 class TestBudgetTierSelection(CustomTestCase):
+    def test_pd_preallocated_row_does_not_publish_confidence_for_reused_slot(self):
+        from sglang.srt.managers import overlap_utils
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+        # Use a full B64 publish with the Static flag on: confidence/Compact
+        # must keep its own relay, even when both publish keywords are present.
+        req_pool_size = 65
+        generations = torch.ones(req_pool_size, dtype=torch.int64)
+        generations[0] = 0
+        pool = types.SimpleNamespace(req_generation=generations)
+        future = overlap_utils.FutureMap.__new__(overlap_utils.FutureMap)
+        future.device = "cpu"
+        future.spec_algo = SpeculativeAlgorithm.DSPARK
+        future._fused_relay_b64 = True
+        future.relay_bypass = False
+        future._deferred_relay = None
+        future.needs_cpu_seq_lens = future.need_topk = future.need_hidden_states = False
+        future.needs_confidence_relay = True
+        future.draft_probs_buf = future.dsa_topk_indices_buf = None
+        future.new_seq_lens_buf = torch.zeros(req_pool_size, dtype=torch.int64)
+        future.output_tokens_buf = torch.full_like(future.new_seq_lens_buf, -1)
+        ready = types.SimpleNamespace(record=lambda: None, synchronize=lambda: None)
+        stream = types.SimpleNamespace(wait_event=lambda event: None)
+        future.publish_ready = ready
+        future.fwd_prepare_d2h_stream = None
+        relay = overlap_utils.ConfidenceRelay(torch.device("cpu"), req_pool_size, pool)
+        future.confidence_relay = relay
+
+        def publish(indices, confidence):
+            future.publish(
+                indices,
+                indices + 1024,
+                confidence=confidence,
+                bonus_tokens=indices + 512,
+                req_pool_indices_cpu=indices,
+            )
+            self.assertIsNone(future._early_bonus_write)
+
+        full_batch = torch.arange(1, req_pool_size)
+        old = torch.full((req_pool_size - 1, 2), 0.5)
+        old[0] = torch.tensor([0.125, 0.25])
+        with patch.object(overlap_utils, "_is_cuda", False):
+            publish(full_batch, old)
+        torch.testing.assert_close(
+            future.new_seq_lens_buf[full_batch], full_batch + 1024
+        )
+        self.assertTrue(future.output_tokens_buf.eq(-1).all())
+
+        # KV preallocation reuses slot 1. Only the incumbent in slot 2
+        # generates another confidence sample before the newcomer is admitted.
+        pool.req_generation[1] += 1
+        incumbent = torch.tensor([2])
+        publish(incumbent, torch.tensor([[0.75, 0.5]]))
+        depth = overlap_utils.CONFIDENCE_RELAY_RING_DEPTH
+        relay.conf_ring = torch.empty((depth, req_pool_size, 2))
+        relay.gen_ring = torch.zeros((depth, req_pool_size), dtype=torch.int64)
+        relay.copy_done = [ready] * depth
+        slots = torch.tensor([1, 2])
+        batch = types.SimpleNamespace(
+            spec_info=types.SimpleNamespace(future_indices=slots),
+            req_pool_indices=slots,
+            req_pool_indices_cpu=slots,
+        )
+
+        def snapshot():
+            for _ in range(overlap_utils.CONFIDENCE_RELAY_RING_LAG):
+                relay.issue_ring_copy(stream=stream, publish_ready=ready)
+            return future.resolve_confidence_cpu(batch)
+
+        def survival(resolved):
+            planner = HostConfidenceBudgetPlanner(
+                sps_table=_cliff_table(),
+                cfg=DSparkScheduleConfig(gamma=2),
+                model_runner=None,
+            )
+            return planner._two_steps_prior_survival(
+                lagged_confidence=resolved.confidence,
+                lagged_generation=resolved.generation,
+                current_generation=pool.req_generation[slots],
+            )
+
+        # Both the direct and lagged reads must reject the old confidence.
+        expected = torch.tensor([[1.0, 1.0], [0.75, 0.375]])
+        torch.testing.assert_close(
+            survival(future.resolve_confidence_cpu(batch)), expected
+        )
+        future.fwd_prepare_d2h_stream = stream
+        with patch.object(
+            torch,
+            "get_device_module",
+            return_value=types.SimpleNamespace(
+                stream=lambda _: nullcontext(), current_stream=lambda: stream
+            ),
+        ):
+            torch.testing.assert_close(survival(snapshot()), expected)
+            publish(torch.tensor([1]), torch.tensor([[0.5, 0.25]]))
+            torch.testing.assert_close(
+                survival(snapshot()), torch.tensor([[0.5, 0.125], [0.75, 0.375]])
+            )
+
+    def test_megamoe_tier_exchange_carries_request_counts_for_idle_rank(self):
+        from sglang.srt.speculative.dspark_components import dspark_planner
+
+        planner = dspark_planner.DSparkVerifyPlanner.__new__(
+            dspark_planner.DSparkVerifyPlanner
+        )
+        planner._dp_tier_gather_enabled = True
+        planner._ppu_megamoe_compact = True
+        batch = types.SimpleNamespace(
+            batch_size=lambda: 0, is_extend_in_batch=False, global_num_tokens=[0]
+        )
+        cpu_group = object()
+        rows = torch.tensor([601, 256, 399, 128], dtype=torch.int64)
+
+        def gather(output, local, *, group):
+            output.copy_(torch.cat([local, rows]))
+
+        with (
+            patch.object(
+                dspark_planner,
+                "get_parallel",
+                return_value=types.SimpleNamespace(
+                    tp_group=types.SimpleNamespace(cpu_group=cpu_group)
+                ),
+            ),
+            patch.object(torch.distributed, "get_world_size", return_value=3),
+            patch.object(dspark_planner, "all_gather_single", side_effect=gather),
+        ):
+            planner._maybe_gather_dp_verify_tier(batch=batch, local_tier_num_tokens=0)
+            self.assertEqual(batch.global_spec_verify_num_reqs, 256)
+            self.assertEqual(batch.global_spec_verify_tier_num_tokens, [0, 601, 399])
+            self.assertEqual(batch.global_num_tokens, [0])
+            tier = dspark_planner.dp_global_verify_tier_num_tokens(
+                global_tier_num_tokens=batch.global_spec_verify_tier_num_tokens
+            )
+            layout = dspark_planner.idle_ragged_layout(
+                tier_num_reqs=batch.global_spec_verify_num_reqs,
+                dp_tier_num_tokens=tier,
+                device=torch.device("cpu"),
+                verify_num_draft_tokens=6,
+                model_runner=_fake_model_runner([384, 768, 1536], max_bs=256),
+            )
+            self.assertEqual(layout.graph_num_tokens, 768)
+
+            # A newly admitted peer without confidence pins the common shape,
+            # even though another active peer can still produce a small budget.
+            rows[0] = -1
+            planner._maybe_gather_dp_verify_tier(batch=batch, local_tier_num_tokens=0)
+            tier = dspark_planner.dp_global_verify_tier_num_tokens(
+                global_tier_num_tokens=batch.global_spec_verify_tier_num_tokens
+            )
+            self.assertIsNone(tier)
+            layout = dspark_planner.idle_ragged_layout(
+                tier_num_reqs=batch.global_spec_verify_num_reqs,
+                dp_tier_num_tokens=tier,
+                device=torch.device("cpu"),
+                verify_num_draft_tokens=6,
+                model_runner=_fake_model_runner([384, 768, 1536], max_bs=256),
+            )
+            self.assertEqual(layout.graph_num_tokens, 1536)
+
+            # A global extend step must not reuse a preceding decode tier.
+            batch.is_extend_in_batch = True
+            planner._maybe_gather_dp_verify_tier(batch=batch, local_tier_num_tokens=0)
+            self.assertIsNone(batch.global_spec_verify_num_reqs)
+            self.assertIsNone(batch.global_spec_verify_tier_num_tokens)
+
     def test_floor_uses_tier_hint_capped_at_uniform_window(self):
         from sglang.srt.speculative.dspark_components.dspark_planner import (
             verify_layout_graph_num_tokens_floor,
