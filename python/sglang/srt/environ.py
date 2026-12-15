@@ -642,6 +642,8 @@ class Envs:
     SGLANG_DSPARK_PPU_UNSORTED_DRAFT_TOPK = EnvBool(False)
     # Carry the normalized Draft shortlist into forced Verify acceptance.
     SGLANG_DSPARK_PPU_COMPACT_DRAFT_PROBS = EnvBool(False)
+    # Fuse compact candidate alignment and simulated bonus sampling for PPU B64.
+    SGLANG_DSPARK_PPU_B64_FUSED_SAMPLING = EnvBool(False)
     # Use sorted PPU DeepSelect FP32 for forced Draft K1024 and returned Top-5.
     SGLANG_DSPARK_PPU_DEEPSELECT_DRAFT_TOP5 = EnvBool(False)
     # Fuse Verify logprob Top-5 with vocabulary remapping (ties use slot order).
