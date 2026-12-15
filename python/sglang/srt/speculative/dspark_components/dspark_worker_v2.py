@@ -3,6 +3,7 @@ import os
 from typing import TYPE_CHECKING, Callable, Optional, Protocol, runtime_checkable
 
 import torch
+
 from sglang.kernels.ops.speculative.dspark.blockwise_rejection import (
     make_rejection_noise,
 )
@@ -118,7 +119,10 @@ from sglang.srt.utils.device import async_h2d, is_sail
 from sglang.srt.utils.log_utils import log_info_on_rank0
 
 if TYPE_CHECKING:
-    from sglang.srt.model_executor.model_runner import ModelRunner, SamplingPrewarmResult
+    from sglang.srt.model_executor.model_runner import (
+        ModelRunner,
+        SamplingPrewarmResult,
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -1046,7 +1050,11 @@ class DSparkWorkerV2(BaseSpecWorker):
     def _idle_verify_ragged_layout(self, batch: ScheduleBatch):
         if batch.global_num_tokens is None or not self._verify_planner.is_compact_mode:
             return None
-        global_bs = max(batch.global_num_tokens)
+        global_bs = (
+            batch.global_spec_verify_num_reqs
+            if batch.global_spec_verify_num_reqs is not None
+            else max(batch.global_num_tokens)
+        )
         if global_bs <= 0:
             return None
         return idle_ragged_layout(
@@ -1136,6 +1144,8 @@ class DSparkWorkerV2(BaseSpecWorker):
             and batch.global_num_tokens is not None
             else None
         )
+        if batch.global_spec_verify_num_reqs is not None:
+            global_num_reqs = batch.global_spec_verify_num_reqs
         if coordination_plan is not None:
             rank = get_parallel().attn_dp_rank
             target_local_only = len(batch.global_num_tokens) == 1
@@ -1342,9 +1352,11 @@ class DSparkWorkerV2(BaseSpecWorker):
                     and self.verify_num_draft_tokens == 4
                     and self._verify_planner.mode_value == "static"
                     and self._verify_epilogue is None
-                    and not batch.return_logprob and not batch.has_grammar
+                    and not batch.return_logprob
+                    and not batch.has_grammar
                     and (
-                        sampling_info is None or (
+                        sampling_info is None
+                        or (
                             sampling_info.is_all_greedy
                             and not sampling_info.has_watermark_candidates
                             and sampling_info.sampling_mask_batch_indices is None
@@ -1576,6 +1588,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             req_pool_indices=batch.req_pool_indices,
             verify_tier_num_tokens=int(batch.spec_verify_tier_num_tokens),
             dp_tier_num_tokens=self._dp_verify_tier_num_tokens(batch),
+            target_graph_replayed=can_run_cuda_graph,
         )
 
         next_draft_input = make_next_draft_input(
