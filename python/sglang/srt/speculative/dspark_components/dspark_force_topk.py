@@ -21,6 +21,9 @@ from sglang.kernels.ops.speculative.dspark.dspark_accept import (
     chain_speculative_sampling_triton,
     gather_two_level_bonus_triton,
 )
+from sglang.kernels.ops.speculative.dspark.simulated_bonus import (
+    draw_compact_bonus,
+)
 from sglang.srt.environ import envs
 from sglang.srt.layers.logprob_buffers import PackedDecodeLogprobs
 from sglang.srt.speculative.dflash_utils import _get_or_create_chain_verify_buffers
@@ -114,7 +117,15 @@ def accept_forced_topk(
     bs, rows = candidates.shape
     if isinstance(draft_probs, CompactDraftProbs):
         local_ids, p, q = align_compact_draft(
-            draft_probs, target.token_ids, target.probs, candidates
+            draft_probs,
+            target.token_ids,
+            target.probs,
+            candidates,
+            try_ppu_hash=(
+                target.best_slots is not None
+                and is_sail()
+                and envs.SGLANG_DSPARK_PPU_B64_FUSED_SAMPLING.get()
+            ),
         )
     else:
         local_ids, p, q = align_draft_to_target(target, draft_probs, candidates)
@@ -163,6 +174,24 @@ def accept_forced_topk(
 def sample_forced_bonus(
     target: ForcedTargetCandidates, correct_len: torch.Tensor
 ) -> torch.Tensor:
+    ids, probs = target.token_ids, target.probs
+    if (
+        target.best_slots is not None
+        and is_sail()
+        and envs.SGLANG_DSPARK_PPU_B64_FUSED_SAMPLING.get()
+        and probs.is_cuda
+        and probs.shape == (64, 4, 1024)
+        and probs.dtype == torch.float32
+        and probs.is_contiguous()
+        and ids.shape == probs.shape
+        and ids.dtype == torch.int32
+        and ids.stride(-1) == 1
+        and ids.stride(0) == 4 * ids.stride(1)
+        and correct_len.shape == (64,)
+        and correct_len.dtype in (torch.int32, torch.int64)
+        and ids.device == probs.device == correct_len.device
+    ):
+        return draw_compact_bonus(probs, ids, correct_len)
     row = torch.arange(correct_len.shape[0], device=correct_len.device)
     cols = correct_len.long()
     slot = torch.multinomial(target.probs[row, cols], num_samples=1).squeeze(-1)
