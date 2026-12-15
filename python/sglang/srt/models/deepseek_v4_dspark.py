@@ -9,8 +9,6 @@ from typing import Iterable, List, Optional, Tuple
 import msgspec
 import torch
 import torch.nn.functional as F
-from torch import nn
-
 from sglang.kernels.ops.attention.dsv4 import fused_q_norm_rope, fused_rope_inplace
 from sglang.kernels.ops.gemm.ppu_b64_dispatch import ppu_b64_cu_count
 from sglang.kernels.ops.speculative.dspark.dspark_draft_model import CommitKvProj
@@ -84,6 +82,7 @@ from sglang.srt.speculative.dspark_components.dspark_config import (
 )
 from sglang.srt.utils import is_gfx1250_supported, is_npu
 from sglang.srt.utils.device import is_sail
+from torch import nn
 
 logger = logging.getLogger(__name__)
 
@@ -165,6 +164,8 @@ class DSparkAttention(MqaAttentionBase):
             wo_b_reduce_results=True,
             rope_original_seq_len=0,
         )
+        self.register_buffer("draft_wv_fp8", None, persistent=False)
+        self.register_buffer("draft_wv_scale", None, persistent=False)
         # wo_b defaults to an all-TP-group reduce; when attn_tp < tp (prefill CP
         # with attn_cp > 1, or DP attention) o is only sharded over attn_tp, so the
         # reduce must run over the attn_tp group or it wrongly sums the CP/DP
@@ -389,7 +390,6 @@ class DSparkAttention(MqaAttentionBase):
             fused_q_norm_rope(q, q_out, self.eps, self.freqs_cis, positions)
             return q_out
         import torch_npu
-
         from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE
 
         q = torch_npu.npu_rms_norm(q, self._q_post_norm_weight, self.eps)[0]
@@ -597,6 +597,16 @@ class DSparkAttention(MqaAttentionBase):
             self.n_local_groups,
             o.shape[1] * o.shape[2] // self.n_local_groups,
         )
+        # DSpark uses TARGET_VERIFY mode for its own local proposal forward.
+        if (
+            self.draft_wv_fp8 is not None
+            and forward_batch.forward_mode.is_target_verify()
+        ):
+            from sglang.srt.layers.ppu_dspark_wv_o import try_draft_wv_o
+
+            fused = try_draft_wv_o(self, o)
+            if fused is not None:
+                return fused
         wo_a = self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1)
         if not _is_npu:
             o = _apply_dspark_wo_a(
@@ -1435,7 +1445,30 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         params_dict = dict(self.named_parameters())
         loaded_params = set()
 
-        weights = _dequant_fp8_wo_a_streaming(weights)
+        retained_pairs = set()
+        if (
+            _is_sail
+            and envs.SGLANG_OPT_PPU_DSV41_DRAFT_DEEPGEMM_WV_O.get()
+            and get_platform().device_sm == 89
+        ):
+            from sglang.srt.layers.ppu_dspark_wv_o import retain_draft_wv
+
+            draft_wv_modules = {
+                f"stages.{i}.self_attn.wo_a.weight": stage.self_attn
+                for i, stage in enumerate(self.stages)
+                if stage.self_attn.is_dsv41 and stage.self_attn.attn_tp_size == 1
+            }
+
+            def on_pair(name, weight, scale):
+                mapped = self._remap_dspark_weight_name(name)
+                attn = draft_wv_modules.get(mapped)
+                if attn is not None and retain_draft_wv(attn, weight, scale):
+                    retained_pairs.add(mapped)
+
+            weights = _dequant_fp8_wo_a_streaming(weights, on_pair=on_pair)
+        else:
+            draft_wv_modules = {}
+            weights = _dequant_fp8_wo_a_streaming(weights)
         n_routed_experts = _dspark_stage_config(self.config).n_routed_experts
         layout = self.draft_expert_layout
 
@@ -1520,6 +1553,16 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
                             "DSpark V4 draft: unexpected weight %r -> %r", name, mapped
                         )
                         continue
+                    attn = draft_wv_modules.get(mapped)
+                    if (
+                        attn is not None
+                        and attn.draft_wv_fp8 is not None
+                        and mapped not in retained_pairs
+                    ):
+                        raise ValueError(
+                            "Cannot reload fused Draft Wv without matching FP8 codes "
+                            "and per-channel scales; restart or disable Draft Wv/O fusion."
+                        )
                     param = params_dict[mapped]
                     weight_loader = getattr(
                         param, "weight_loader", default_weight_loader
