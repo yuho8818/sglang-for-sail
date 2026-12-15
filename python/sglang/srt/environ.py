@@ -2281,6 +2281,7 @@ class Envs:
     SGLANG_OPT_PPU_DSV41_DEEPGEMM_WV_O = EnvBool(False)
     # Experimental: quantize BF16 DSpark Draft context before fused Wv/O.
     SGLANG_OPT_PPU_DSV41_DRAFT_DEEPGEMM_WV_O = EnvBool(False)
+    SGLANG_OPT_PPU_DSV41_DRAFT_MEGA_WV_O = EnvBool(False)
     SGLANG_EXPERIMENT_PPU_DSV41_MHC_FUSED_STATS_SMALL = EnvBool(False)
     # Emit per-token FP8 (E4M3 + FP32 row scale) alongside BF16 from MegaMHC on SAIL SM89+.
     SGLANG_OPT_DSV41_MEGA_MHC_TOKEN_FP8 = EnvBool(_default_sail)
