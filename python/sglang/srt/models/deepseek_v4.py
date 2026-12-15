@@ -65,6 +65,7 @@ from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import (
 from sglang.srt.hardware_backend.npu.utils import (
     use_npu_arch35_mxfp8_wo_a,
 )
+from sglang.srt.hardware_backend.sail.moe import ultra_ep
 from sglang.srt.hf_transformers import get_rope_config
 from sglang.srt.layers.attention.deepseek_v4_backend import DSV4Metadata
 from sglang.srt.layers.attention.dsa.utils import (
@@ -4530,24 +4531,30 @@ class DeepseekV4Model(nn.Module):
             and envs.SGLANG_EXPERIMENT_PPU_DSV41_ENGRAM_WKV_LOOKAHEAD.get()
             else None
         )
-        self.layers, self.start_layer, self.end_layer = make_pp_layers(
-            config.num_hidden_layers,
-            lambda idx, prefix: DeepseekV4DecoderLayer(
-                config=config,
-                layer_id=idx,
-                quant_config=quant_config,
-                prefix=prefix,
-                alt_streams=self.alt_streams,
-                engram_layout=self.engram_layout,
-                hc_stats_stream=self.hc_stats_stream,
-                moe_routed_quant_stream=self.moe_routed_quant_stream,
-            ),
-            prefix=add_prefix("layers", prefix),
-            final_read=hc_boundary.FinalRead() if _is_cuda else None,
-            stage_facts=functools.partial(hc_boundary.stages, config)
-            if _is_cuda
-            else None,
+        weight_pool = (
+            ultra_ep.model_weight_pool(config.num_hidden_layers)
+            if get_moe_a2a_backend().is_megamoe()
+            else nullcontext()
         )
+        with weight_pool:
+            self.layers, self.start_layer, self.end_layer = make_pp_layers(
+                config.num_hidden_layers,
+                lambda idx, prefix: DeepseekV4DecoderLayer(
+                    config=config,
+                    layer_id=idx,
+                    quant_config=quant_config,
+                    prefix=prefix,
+                    alt_streams=self.alt_streams,
+                    engram_layout=self.engram_layout,
+                    hc_stats_stream=self.hc_stats_stream,
+                    moe_routed_quant_stream=self.moe_routed_quant_stream,
+                ),
+                prefix=add_prefix("layers", prefix),
+                final_read=hc_boundary.FinalRead() if _is_cuda else None,
+                stage_facts=functools.partial(hc_boundary.stages, config)
+                if _is_cuda
+                else None,
+            )
         if self.pp_group.is_last_rank:
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         else:

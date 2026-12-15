@@ -30,6 +30,7 @@ from torch.nn.parameter import Parameter
 # setdefault preserves any explicit user override.
 os.environ.setdefault("TLLM_LOG_LEVEL", "INFO")
 from sglang.srt.environ import envs
+from sglang.srt.hardware_backend.sail.moe import ultra_ep
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.amx_utils import (
     CPUQuantMethod,
@@ -886,29 +887,28 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         self.intermediate_size_per_partition = intermediate_size_per_partition_after_pad
 
         self.hidden_size = hidden_size
+        experts = layer.num_local_experts
+        intermediate = self.intermediate_size_per_partition
+        w13_shape = (experts, 2 * intermediate, hidden_size // 2)
+        s13_shape = (experts, 2 * intermediate, hidden_size // mxfp4_block)
+        w2_shape = (experts, hidden_size, intermediate // 2)
+        s2_shape = (experts, hidden_size, intermediate // mxfp4_block)
+        w13_out = s13_out = w2_out = s2_out = None
+        if _is_sail and self.use_mega_moe and envs.SGLANG_OPT_ULTRA_EP_PPU.get():
+            w13_out, s13_out, w2_out, s2_out = ultra_ep.checkpoint_views(
+                layer, w13_shape, s13_shape, w2_shape, s2_shape
+            )
+
         # Fused gate_up_proj (column parallel)
         w13_weight = torch.nn.Parameter(
-            torch.zeros(
-                layer.num_local_experts,
-                2 * intermediate_size_per_partition_after_pad,
-                hidden_size // 2,
-                dtype=weight_dtype,
-            ),
+            torch.zeros(w13_shape, dtype=weight_dtype, out=w13_out),
             requires_grad=False,
         )
         layer.register_parameter("w13_weight", w13_weight)
         set_weight_attrs(w13_weight, extra_weight_attrs)
 
         w13_weight_scale = torch.nn.Parameter(
-            torch.full(
-                (
-                    layer.num_local_experts,
-                    2 * intermediate_size_per_partition_after_pad,
-                    hidden_size // mxfp4_block,
-                ),
-                fill_value=_UE8M0_ONE,
-                dtype=scale_dtype,
-            ),
+            torch.full(s13_shape, _UE8M0_ONE, dtype=scale_dtype, out=s13_out),
             requires_grad=False,
         )
         layer.register_parameter("w13_weight_scale", w13_weight_scale)
@@ -932,27 +932,14 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
 
         # down_proj (row parallel)
         w2_weight = torch.nn.Parameter(
-            torch.zeros(
-                layer.num_local_experts,
-                hidden_size,
-                intermediate_size_per_partition_after_pad // 2,
-                dtype=weight_dtype,
-            ),
+            torch.zeros(w2_shape, dtype=weight_dtype, out=w2_out),
             requires_grad=False,
         )
         layer.register_parameter("w2_weight", w2_weight)
         set_weight_attrs(w2_weight, extra_weight_attrs)
 
         w2_weight_scale = torch.nn.Parameter(
-            torch.full(
-                (
-                    layer.num_local_experts,
-                    hidden_size,
-                    intermediate_size_per_partition_after_pad // mxfp4_block,
-                ),
-                fill_value=_UE8M0_ONE,
-                dtype=scale_dtype,
-            ),
+            torch.full(s2_shape, _UE8M0_ONE, dtype=scale_dtype, out=s2_out),
             requires_grad=False,
         )
         layer.register_parameter("w2_weight_scale", w2_weight_scale)
@@ -1106,6 +1093,10 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                             torch.stack(list(layer.w2_weight_scale)),
                         ),
                     )
+                    if hasattr(layer, "_ultra_ep_allocation"):
+                        l1_pair, l2_pair = ultra_ep.store_packed_weights(
+                            layer, l1_pair, l2_pair
+                        )
                     layer.mega_l1_weights = l1_pair
                     layer.mega_l2_weights = l2_pair
                     layer.w13_weight.data = l1_pair[0]
