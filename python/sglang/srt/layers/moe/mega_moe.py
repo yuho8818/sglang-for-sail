@@ -26,6 +26,7 @@ import torch
 from sglang.kernels.ops.moe.dsv4 import mega_moe_pre_dispatch
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
+from sglang.srt.hardware_backend.sail.moe import ultra_ep
 from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
 from sglang.srt.layers.dp_attention import get_dp_global_num_tokens
 from sglang.srt.layers.moe.mega_gate import run_mega_gate, should_use_mega_gate
@@ -168,6 +169,8 @@ def _get_mega_moe_symm_buffer(
     *,
     mma_type: str,
     activation: str = "swiglu",
+    ultra_ep_manager=None,
+    use_ultra_ep: bool = False,
 ) -> SymmBuffer:
     import deep_gemm
 
@@ -196,6 +199,11 @@ def _get_mega_moe_symm_buffer(
         return _MEGA_MOE_SYMM_BUFFER[key]
     if _is_sail:
         mma_type = _ppu_mega_moe_mma_type(mma_type)
+
+    logical_experts = num_experts
+    share_workspace = ultra_ep_manager is not None and mma_type == "fp4xfp4"
+    if ultra_ep_manager is not None and (use_ultra_ep or share_workspace):
+        num_experts = ultra_ep_manager.num_global_physical_experts
 
     with _configure_mega_moe_deep_gemm_num_sms(deep_gemm):
         key = (
@@ -232,6 +240,27 @@ def _get_mega_moe_symm_buffer(
             # Cache it and stop the MLOPart MPS helper, which blocks cuda-checkpoint.
             if is_sm100_supported():
                 _destroy_mega_moe_localizer()
+        if share_workspace:
+            # Build both layouts before execution/capture. The physical buffer
+            # owns staging and protocol state even for native decode batches.
+            view_key = key + (logical_experts,)
+            view = _MEGA_MOE_SYMM_BUFFER.get(view_key)
+            if view is None:
+                view = deep_gemm.SymmBuffer(
+                    group,
+                    logical_experts,
+                    num_max_tokens_per_rank,
+                    num_topk,
+                    hidden,
+                    intermediate_hidden,
+                    num_shared_experts=num_shared_experts,
+                    mma_type=mma_type,
+                    activation=activation,
+                    base=buf,
+                )
+                _MEGA_MOE_SYMM_BUFFER[view_key] = view
+            if not use_ultra_ep:
+                return view
     return buf
 
 
@@ -266,6 +295,8 @@ def is_mega_moe_experts_ready(experts) -> bool:
     if _is_sail:
         if getattr(experts, "_mega_moe_mma_type", None) == SM80_INT8_MMA_TYPE:
             return _device_sm == 80
+        if getattr(experts, "_ultra_ep_manager", None) is not None:
+            return True
         return _device_sm >= 89 and _mega_moe_mma_type(experts) in (
             "mxf4xmxf4",
             "fp8xfp8_channelwise",
@@ -416,7 +447,16 @@ def forward_mega_moe(
 
     shared_output = None if fused_shared else moe._forward_shared_experts(hidden_states)
 
-    with mega_stream_ctx, _record_mega_moe_recv_counts(moe) as eplb_load_row:
+    use_ultra_ep = (
+        _is_sail
+        and getattr(moe.experts, "_ultra_ep_manager", None) is not None
+        and ultra_ep.use_for_batch(forward_batch)
+    )
+
+    # The recorder's row has logical width. With replicas, keep the sender
+    # histogram from top-k instead of passing that row to the physical kernel.
+    record = nullcontext() if use_ultra_ep else _record_mega_moe_recv_counts(moe)
+    with mega_stream_ctx, record as eplb_load_row:
         y = _run_mega_routed(
             moe,
             hidden_states,
@@ -424,6 +464,7 @@ def forward_mega_moe(
             input_ids_global,
             num_tokens,
             eplb_load_row=eplb_load_row,
+            use_ultra_ep=use_ultra_ep,
         )
 
     if fork_mega_moe:
@@ -443,7 +484,7 @@ def forward_mega_moe(
     return y
 
 
-def _mega_moe_buffer(moe: DeepseekV2MoE):
+def _mega_moe_buffer(moe: DeepseekV2MoE, *, use_ultra_ep: bool = False):
     from sglang.srt.runtime_context import get_parallel
 
     return _get_mega_moe_symm_buffer(
@@ -459,6 +500,8 @@ def _mega_moe_buffer(moe: DeepseekV2MoE):
             0 if moe.mega_shared_l1_weights is None else moe.n_shared_experts
         ),
         mma_type=_mega_moe_mma_type(moe.experts),
+        ultra_ep_manager=getattr(moe.experts, "_ultra_ep_manager", None),
+        use_ultra_ep=use_ultra_ep,
     )
 
 
@@ -469,13 +512,26 @@ def allocate_mega_moe_buffers(model: torch.nn.Module) -> None:
         return
     from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
 
+    # Target and draft may reuse the same layer IDs and shapes. Keep managers
+    # local to this model, with their lifetime tied to its expert modules.
+    managers = {} if ultra_ep.enabled_for_model() else None
+
     buffers = {}
     for module in model.modules():
-        if isinstance(module, DeepseekV2MoE) and is_mega_moe_experts_ready(
-            module.experts
-        ):
+        if not isinstance(module, DeepseekV2MoE):
+            continue
+        if managers is not None:
+            ultra_ep.register_weights(module.experts, managers)
+        if is_mega_moe_experts_ready(module.experts):
             buf = _mega_moe_buffer(module)
             buffers[id(buf)] = buf
+            if (
+                getattr(module.experts, "_ultra_ep_manager", None) is not None
+                and _mega_moe_mma_type(module.experts) == "bf16xmxfp4"
+            ):
+                # W4A16 cannot alias layouts with different expert counts.
+                buf = _mega_moe_buffer(module, use_ultra_ep=True)
+                buffers[id(buf)] = buf
     if buffers:
         logger.info(
             "MegaMoE symmetric buffers resident before KV cache sizing: "
@@ -614,9 +670,10 @@ def _run_mega_routed(
     input_ids_global: Optional[torch.Tensor],
     num_tokens: int,
     eplb_load_row: Optional[torch.Tensor] = None,
+    use_ultra_ep: bool = False,
 ) -> torch.Tensor:
     hidden_size = moe.config.hidden_size
-    buf = _mega_moe_buffer(moe)
+    buf = _mega_moe_buffer(moe, use_ultra_ep=use_ultra_ep)
 
     routing = None
     if should_use_mega_gate(moe, hidden_states, forward_batch):
@@ -629,6 +686,7 @@ def _run_mega_routed(
             or (
                 _is_sail
                 and mma_type == "mxf4xmxf4"
+                and not use_ultra_ep
                 and num_tokens > 0
                 and _ppu_mhc_direct_mxfp4_ready(hidden_states, buf, num_tokens)
             )
@@ -696,6 +754,7 @@ def _run_mega_routed(
         routing_in_buffer=routing is not None and routing.in_buffer,
         buf=buf,
         eplb_load_row=eplb_load_row,
+        use_ultra_ep=use_ultra_ep,
     )
 
 
@@ -739,6 +798,7 @@ def run_mega_routed_experts(
     routing_in_buffer: bool = False,
     buf: Optional[SymmBuffer] = None,
     eplb_load_row: Optional[torch.Tensor] = None,
+    use_ultra_ep: bool = False,
 ) -> torch.Tensor:
     # Rows are this rank's tokens; the returned rows are fully combined.
     import deep_gemm
@@ -769,6 +829,8 @@ def run_mega_routed_experts(
             num_shared_experts=num_shared_experts,
             mma_type=mma_type,
             activation=activation,
+            ultra_ep_manager=getattr(experts, "_ultra_ep_manager", None),
+            use_ultra_ep=use_ultra_ep,
         )
 
     topk_ids_dtype = torch.int64 if _is_sail else torch.int32
@@ -781,11 +843,19 @@ def run_mega_routed_experts(
         )
         topk_ids_in = topk_weights_in = None
     elif num_tokens > 0:
-        topk_ids_in = topk_ids.to(topk_ids_dtype)
+        # UltraEP makes its own contiguous int64 copy for in-place rerouting.
+        topk_ids_in = topk_ids if use_ultra_ep else topk_ids.to(topk_ids_dtype)
         topk_weights_in = topk_weights.to(torch.float32)
     else:
         topk_ids_in = hidden_states.new_empty((0, top_k), dtype=topk_ids_dtype)
         topk_weights_in = hidden_states.new_empty((0, top_k), dtype=torch.float32)
+
+    preparation = None
+    if use_ultra_ep:
+        # Empty ranks still participate in placement and can receive work.
+        assert not routing_in_buffer and eplb_load_row is None
+        preparation = ultra_ep.prepare(experts, topk_ids_in)
+        topk_ids_in = preparation.topk_ids
 
     if _device_sm == 90 and not _is_sail:
         return run_sm90_mega_routed(
@@ -861,7 +931,11 @@ def run_mega_routed_experts(
             if (
                 mxfp4_tag is not None
                 and mma_type == "mxf4xmxf4"
-                and mxfp4_tag[0] is buf
+                # MegaMHC staged the input through the logical workspace view.
+                and (
+                    mxfp4_tag[0] is buf
+                    or (use_ultra_ep and mxfp4_tag[0].x.data_ptr() == buf.x.data_ptr())
+                )
                 and mxfp4_tag[1] == num_tokens
                 and mxfp4_tag[2].dtype == torch.uint8
             )
@@ -987,6 +1061,10 @@ def run_mega_routed_experts(
         # PPU's fp4_fp4_mega_moe takes the shared experts outside the kernel.
         kernel_kwargs["shared_l1_weights"] = shared_l1_weights
         kernel_kwargs["shared_l2_weights"] = shared_l2_weights
+    if preparation is not None:
+        # Overlap the async weight pull with rerouting and pre-dispatch.
+        preparation.weight_event.current_stream_wait()
+        kernel_kwargs.update(preparation.kernel_kwargs)
     with _configure_mega_moe_deep_gemm_num_sms(deep_gemm):
         if _is_sail:
             kernel_name = {
