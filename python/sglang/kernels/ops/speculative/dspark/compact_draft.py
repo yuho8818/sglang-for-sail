@@ -6,6 +6,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.jit.utils import cache_once, load_jit
+
 
 class CompactDraftProbs(NamedTuple):
     token_ids: torch.Tensor
@@ -173,15 +175,62 @@ def _align_probs(
         tl.store(P + (verify_row + 1) * (KT + 1) + KT, 0.0)
 
 
-def align_compact_draft(draft, target_ids, target_probs, candidates):
+@cache_once
+def _jit_align_compact_module():
+    return load_jit(
+        "dspark_align_compact_b64",
+        cuda_files=["speculative/dspark_align_compact.cuh"],
+        cuda_wrappers=[("run", "align_compact_b64")],
+    )
+
+
+def _can_align_ppu_hash(draft, target_ids, target_probs, candidates):
+    return (
+        candidates.is_cuda
+        and candidates.shape == (64, 4)
+        and candidates.dtype == torch.int64
+        and draft.probs.shape == draft.token_ids.shape == (64, 3, 1024)
+        and target_ids.shape == target_probs.shape == (64, 4, 1024)
+        and target_ids.dtype == draft.token_ids.dtype == torch.int32
+        and target_probs.dtype == draft.probs.dtype == torch.float32
+        and all(
+            v.device == candidates.device and v.is_contiguous()
+            for v in (
+                draft.token_ids,
+                draft.probs,
+                target_ids,
+                target_probs,
+                candidates,
+            )
+        )
+    )
+
+
+def align_compact_draft(
+    draft, target_ids, target_probs, candidates, *, try_ppu_hash=False
+):
     bs, gamma, kd = draft.probs.shape
     kt = target_probs.shape[-1]
     assert target_ids.shape == target_probs.shape == (bs, gamma + 1, kt)
     assert candidates.shape == (bs, gamma + 1)
-    packed = draft.token_ids.new_empty((bs, gamma, kd), dtype=torch.int64)
     ids = torch.empty_like(candidates, memory_format=torch.contiguous_format)
     p = target_probs.new_empty((bs, gamma + 1, kt + 1))
     q = target_probs.new_empty((bs, gamma, kt + 1))
+    if try_ppu_hash and _can_align_ppu_hash(
+        draft, target_ids, target_probs, candidates
+    ):
+        _jit_align_compact_module().run(
+            draft.token_ids,
+            draft.probs,
+            target_ids,
+            target_probs,
+            candidates,
+            ids,
+            p,
+            q,
+        )
+        return ids, p, q
+    packed = draft.token_ids.new_empty((bs, gamma, kd), dtype=torch.int64)
     _sort_id_prob[(bs * gamma,)](
         draft.token_ids.contiguous(),
         draft.probs.contiguous(),
