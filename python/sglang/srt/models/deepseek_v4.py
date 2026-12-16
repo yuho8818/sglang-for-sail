@@ -4770,6 +4770,24 @@ class DeepseekV4Model(nn.Module):
                         )
 
                         prefetch_engram_host_rows(engrams, hash_ids, forward_batch)
+        if (
+            self.engram_hasher is not None
+            and hash_ids is not None
+            and not cp_extend
+            and forward_batch.forward_mode.is_extend_without_speculative()
+        ):
+            prefetch_end = (
+                self.end_layer
+                if self.late_layer_start is None
+                else min(self.end_layer, self.late_layer_start)
+            )
+            engrams = [
+                self.layers[i].engram for i in range(self.start_layer, prefetch_end)
+            ]
+            if any(layer is not None for layer in engrams):
+                from sglang.srt.layers.engram import prefetch_engram_peer_rows
+
+                prefetch_engram_peer_rows(engrams, hash_ids)
         tail = None
         if (
             self.late_layer_start is not None
