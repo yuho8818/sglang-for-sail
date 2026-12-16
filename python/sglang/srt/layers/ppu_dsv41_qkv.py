@@ -192,6 +192,9 @@ def get_uniform_qkv(*, packet_weights=False):
 
 
 def try_project(attn, x, x_quant, positions, batch, attn_backend, pool):
+    is_extend = getattr(
+        batch.forward_mode, "is_extend_without_speculative", lambda: False
+    )()
     if (
         not attn.fuse_wqa_wkv
         or not attn.mega_wq_b_permuted
@@ -207,7 +210,11 @@ def try_project(attn, x, x_quant, positions, batch, attn_backend, pool):
         or x.shape[1] != 5120
         or not x.is_contiguous()
         or x.shape[0] == 0
-        or not (batch.forward_mode.is_decode() or batch.forward_mode.is_target_verify())
+        or not (
+            batch.forward_mode.is_decode()
+            or batch.forward_mode.is_target_verify()
+            or is_extend
+        )
     ):
         return None
 
@@ -324,8 +331,11 @@ def try_project(attn, x, x_quant, positions, batch, attn_backend, pool):
     ):
         logger.info("DSV41_FUSED_QKV_Q8_HIT rows=%d layer=%d", rows, attn.layer_id)
         attn_backend._fused_qkv_q8_logged = True
+    if is_extend and not getattr(attn_backend, "_fused_qkv_extend_logged", False):
+        logger.info("DSV41_FUSED_QKV_EXTEND_HIT rows=%d layer=%d", rows, attn.layer_id)
+        attn_backend._fused_qkv_extend_logged = True
     main_q = q
     if not packet_weights and attn.indexer is not None:
-        index_q = q[:, _MAIN_Q:]
+        index_q = q[:, _MAIN_Q:].contiguous()
         main_q = q[:, :_MAIN_Q].contiguous()
     return main_q.view(rows, 64, 512), index_q

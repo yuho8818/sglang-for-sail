@@ -1683,7 +1683,6 @@ class MQALayer(MqaAttentionBase):
                 and self.n_local_heads == 64
                 and self.attn_tp_size == 1
                 and envs.SGLANG_OPT_DSV41_MEGA_FP8.get()
-                and envs.SGLANG_OPT_PPU_DSV41_DEEPGEMM_QKV.get()
                 and not self.q_head_norm
             ):
                 from sglang.srt.layers.ppu_dsv41_qkv import (
@@ -1876,9 +1875,13 @@ class MQALayer(MqaAttentionBase):
             and (
                 forward_batch.forward_mode.is_decode()
                 or forward_batch.forward_mode.is_target_verify()
+                or forward_batch.forward_mode.is_extend_without_speculative()
             )
         ):
-            if envs.SGLANG_OPT_PPU_DSV41_DEEPGEMM_WV_O.get():
+            if (
+                envs.SGLANG_OPT_PPU_DSV41_DEEPGEMM_WV_O.get()
+                or forward_batch.forward_mode.is_extend_without_speculative()
+            ):
                 from sglang.srt.layers.ppu_dsv41_output_projection import (
                     try_deepgemm_project,
                 )
@@ -3215,7 +3218,10 @@ class MQALayer(MqaAttentionBase):
             _is_sail
             and self.use_mega_attention
             and envs.SGLANG_OPT_DSV41_MEGA_FP8.get()
-            and envs.SGLANG_OPT_PPU_DSV41_DEEPGEMM_QKV.get()
+            and (
+                envs.SGLANG_OPT_PPU_DSV41_DEEPGEMM_QKV.get()
+                or forward_batch.forward_mode.is_extend_without_speculative()
+            )
             and not envs.SGLANG_DSV4_USE_BF16_KV_QUANT_SOURCE.get()
             and not unified
             and not is_cp_active(forward_batch)
@@ -3224,6 +3230,7 @@ class MQALayer(MqaAttentionBase):
             and (
                 forward_batch.forward_mode.is_decode()
                 or forward_batch.forward_mode.is_target_verify()
+                or forward_batch.forward_mode.is_extend_without_speculative()
             )
         ):
             from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
@@ -3688,10 +3695,7 @@ class MQALayer(MqaAttentionBase):
     def _project_wo_b(self, o, defer_all_reduce: bool = False):
         from sglang.srt.layers.moe.utils import should_skip_mlp_all_reduce
 
-        if _is_sail and (
-            envs.SGLANG_OPT_PPU_DSV41_FUSED_OUTPUT_PROJECTION.get()
-            or envs.SGLANG_OPT_PPU_DSV41_DEEPGEMM_WV_O.get()
-        ):
+        if _is_sail:
             from sglang.srt.layers.ppu_dsv41_output_projection import ProjectedOutput
 
             if isinstance(o, ProjectedOutput):

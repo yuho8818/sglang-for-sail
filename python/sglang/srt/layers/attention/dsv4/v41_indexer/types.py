@@ -74,7 +74,7 @@ class PrefillInputs(msgspec.Struct, frozen=True, kw_only=True):
     compress_ratio: int
     freqs_cis: torch.Tensor
     x: torch.Tensor  # [rows, hidden] bf16
-    q_lora: torch.Tensor  # [rows, q_lora_rank]
+    q_lora: Optional[torch.Tensor]  # [rows, q_lora_rank], or None with projected_q
     positions: torch.Tensor  # [rows] absolute position of each row
 
     # [rows] req_to_token row of each query row; None under prefill CP, where a
@@ -108,6 +108,7 @@ class PrefillInputs(msgspec.Struct, frozen=True, kw_only=True):
     # without a sharded path ignore it and score every row.
     row_shard: Optional[RowShard] = None
     cp_active: bool = False
+    projected_q: Optional[torch.Tensor] = None  # [rows, heads * head_dim], before RoPE
 
     def reset_outputs(self) -> None:
         self.out_raw_indices.fill_(-1)

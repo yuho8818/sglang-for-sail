@@ -3877,9 +3877,11 @@ class DeepseekV4AttnBackend(
                 run_indexer
                 and layer.indexer is not None
                 and q_lora is None
+                and not is_cp_active(forward_batch)
                 and (
                     forward_batch.forward_mode.is_decode()
                     or forward_batch.forward_mode.is_target_verify()
+                    or forward_batch.forward_mode.is_extend_without_speculative()
                 )
             )
         if forward_batch.encoder_swa_replay:
@@ -4516,6 +4518,7 @@ class DeepseekV4AttnBackend(
                 forward_batch,
                 rows_per_request,
                 allow_row_shard=rows_per_request is None,
+                projected_index_q=projected_index_q,
             )
             if is_source:
                 published = self.prefill_candidates.publish_prefill(inputs)
@@ -4581,6 +4584,7 @@ class DeepseekV4AttnBackend(
         rows_per_request,
         *,
         allow_row_shard: bool = False,
+        projected_index_q: Optional[torch.Tensor] = None,
     ) -> PrefillInputs:
         core = self.forward_metadata.core_metadata
         tail = self.forward_metadata.late_layer_tail
@@ -4643,6 +4647,7 @@ class DeepseekV4AttnBackend(
             ),
             row_shard=row_shard,
             cp_active=is_cp_active(forward_batch),
+            projected_q=projected_index_q,
         )
 
     def _indexer_row_shard(self, layer, *, num_rows: int) -> Optional[RowShard]:

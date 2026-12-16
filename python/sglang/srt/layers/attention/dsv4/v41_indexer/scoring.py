@@ -391,6 +391,7 @@ def get_deep_gemm_prefill_data(
         freqs_cis=inputs.freqs_cis,
         positions=inputs.positions,
         weights_dtype=weights_dtype,
+        projected_q=inputs.projected_q,
     )
     return DeepGEMMPrefillData(
         k_slots=inputs.k_slots,
@@ -615,7 +616,12 @@ def prefill_requests(
         )
     )
     inputs.reset_outputs()
-    q = indexer.queries(inputs.q_lora, inputs.freqs_cis[pos])
+    if inputs.projected_q is not None:
+        q = indexer.rope_queries(
+            inputs.projected_q.contiguous(), inputs.freqs_cis[pos]
+        )
+    else:
+        q = indexer.queries(inputs.q_lora, inputs.freqs_cis[pos])
     weights = indexer.head_weights(inputs.x)
     # A compressed position is visible once the query has passed its last token.
     compress_lens = (pos + 1) // ratio
