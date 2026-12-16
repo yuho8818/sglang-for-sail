@@ -3313,6 +3313,7 @@ class DeepseekV4AttnBackend(
         if not (
             self.dsv4_prefill_backend == "flashmla_sparse_q8"
             and self.is_dsv41
+            and not self.mega_attn
             and _q8kv8_ppu_supported()
             and get_parallel().attn_dp_size == 1
             and get_spec().speculative_algorithm is None
