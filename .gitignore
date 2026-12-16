@@ -5,6 +5,7 @@ __pycache__/
 
 # C extensions
 *.so
+/python/sglang/kernels/ops/embeddings/engram-wkv-row-cache.hgbin
 
 # Distribution / packaging
 .Python
