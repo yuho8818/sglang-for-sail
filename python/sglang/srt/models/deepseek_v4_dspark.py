@@ -9,6 +9,7 @@ import msgspec
 import torch
 import torch.nn.functional as F
 from sglang.kernels.ops.attention.dsv4 import fused_q_norm_rope, fused_rope_inplace
+from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
 from sglang.kernels.ops.speculative.dspark.dspark_draft_model import CommitKvProj
 from sglang.srt.configs.deepseek_v4 import DeepSeekV4Config
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
@@ -19,6 +20,7 @@ from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
     is_unified_kv_triton,
 )
+from sglang.srt.layers.deep_gemm_wrapper.configurer import ENABLE_JIT_DEEPGEMM
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.layer_boundary import layer_stack
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
@@ -210,12 +212,110 @@ class DSparkAttention(MqaAttentionBase):
 
         self.alt_streams = alt_streams
         self._multi_stream_bs_limit = 128 if get_platform().is_blackwell else 64
+        self._joint_qkva_enabled = (
+            _is_sail
+            and self.is_dsv41
+            and self.attn_tp_size == 1
+            and envs.SGLANG_EXPERIMENT_PPU_DSV41_DRAFT_QKVA_PACK.get()
+        )
+        self._joint_qkva_weight = None
+        self._direct_weight_update_error = (
+            "Update Draft QKV weights with the default load format to refresh packed buffers."
+            if (
+                _is_sail
+                and self.is_dsv41
+                and envs.SGLANG_EXPERIMENT_PPU_DSV41_DRAFT_QKVA_PACK.get()
+            )
+            else None
+        )
         if _is_npu:
             self.register_buffer(
                 "_q_post_norm_weight",
                 torch.ones(self.head_dim),
                 persistent=False,
             )
+
+    def _pack_joint_qkva_weights(self):
+        from sglang.srt.layers.quantization.fp8_utils import is_per_token_fp8_linear
+
+        linears = (self.wq_a, self.wkv)
+        if not all(
+            is_per_token_fp8_linear(linear) and getattr(linear, "bias", None) is None
+            for linear in linears
+        ):
+            return None
+        weights = tuple(linear.weight.t().contiguous() for linear in linears)
+        if tuple(weight.shape for weight in weights) != ((1280, 5120), (512, 5120)):
+            return None
+        scales = tuple(linear.weight_scale.reshape(-1, 1) for linear in linears)
+        packed_bytes = torch.cat(tuple(weight.view(torch.uint8) for weight in weights))
+        return packed_bytes.view(torch.float8_e4m3fn), torch.cat(scales)
+
+    def _refresh_joint_qkva_weights(self):
+        if self._joint_qkva_weight is None:
+            return
+        refreshed = self._pack_joint_qkva_weights()
+        if refreshed is None:
+            raise ValueError("Draft QKV weight layout changed during reload")
+        # Existing graph captures retain the original buffer addresses.
+        self._joint_qkva_weight[0].view(torch.uint8).copy_(
+            refreshed[0].view(torch.uint8)
+        )
+        self._joint_qkva_weight[1].copy_(refreshed[1])
+
+    def _joint_qkva(self, activation, forward_batch, pool):
+        if (
+            not self._joint_qkva_enabled
+            or is_unified_kv_triton()
+            # Both store kernels accept the packed projection's KV row stride.
+            or (
+                not pool.uniform_fp8
+                and pool.kv_layout not in (KVLayout.V4, KVLayout.V41, KVLayout.V41_NEW)
+            )
+            or not forward_batch.forward_mode.is_target_verify()
+            or activation.ndim != 2
+            or activation.shape[1] != 5120
+            or activation.shape[0] not in (96, 192, 384, 768)
+            or activation.dtype != torch.bfloat16
+            or not activation.is_cuda
+            or not envs.SGLANG_SAIL_DEEPGEMM_DENSE.get()
+            or not ENABLE_JIT_DEEPGEMM
+        ):
+            return None
+        cu_count = torch.cuda.get_device_properties(
+            activation.device
+        ).multi_processor_count
+        rows = activation.shape[0]
+        if cu_count != 39 and not (cu_count == 36 and rows == 192):
+            return None
+        if self._joint_qkva_weight is None:
+            # CUDA graph warmup prepares read-only weights after quantization.
+            if torch.cuda.is_current_stream_capturing():
+                return None
+            packed = self._pack_joint_qkva_weights()
+            if packed is None:
+                return None
+            self._joint_qkva_weight = packed
+
+        import deep_gemm
+
+        from sglang.kernels.ops.quantization.fp8_kernel import (
+            sglang_per_token_quant_fp8,
+        )
+
+        quantized = sglang_per_token_quant_fp8(activation.contiguous())
+        projected = activation.new_empty((rows, 1792))
+        # Only the 192-row projection benefits from the fixed tile.
+        options = {}
+        if rows == 192:
+            options["configs"] = (cu_count, 192, 64, 256, 48, 32, 3, (0, 0, 0))
+        deep_gemm.fp8_gemm_nt(
+            quantized,
+            self._joint_qkva_weight,
+            projected,
+            **options,
+        )
+        return projected.split((1280, 512), dim=1)
 
     def kv_proj_only(self, x: torch.Tensor) -> torch.Tensor:
         kv, _ = self.wkv(x)
@@ -261,8 +361,12 @@ class DSparkAttention(MqaAttentionBase):
         q_out: Optional[torch.Tensor] = None,
         *,
         use_mega: bool = False,
+        projected_q: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        q, _ = self.wq_a(x)
+        if projected_q is None:
+            q, _ = self.wq_a(x)
+        else:
+            q = projected_q
         q = self.q_norm(q)
         if use_mega:
             from sglang.srt.layers.ppu_dspark_wv_o import project_draft_mega_q_b
@@ -367,11 +471,22 @@ class DSparkAttention(MqaAttentionBase):
             )
             q_out = q_padded[:, : self.n_local_heads, :]
 
+        use_mega = (
+            self.draft_mega_wv is not None
+            and self.draft_mega_q_b is not None
+            and forward_batch.forward_mode.is_target_verify()
+            and hidden_states.shape[0] in self._draft_mega_rows
+            and hidden_states.shape == (3 * forward_batch.batch_size, 5120)
+            and q_out is not None
+            and q_out.dtype == torch.float8_e4m3fn
+        )
+        joint = self._joint_qkva(hidden_states, forward_batch, pool)
         x_proj: torch.Tensor | Tuple[torch.Tensor, torch.Tensor, torch.dtype] = (
             hidden_states
         )
         if (
-            hidden_states.is_cuda
+            joint is None
+            and hidden_states.is_cuda
             and hidden_states.ndim == 2
             and hidden_states.shape[0] > 0
             and hidden_states.dtype in (torch.bfloat16, torch.float16)
@@ -384,16 +499,35 @@ class DSparkAttention(MqaAttentionBase):
             x_q, x_scale = sglang_per_token_quant_fp8(hidden_states.contiguous())
             x_proj = (x_q, x_scale, hidden_states.dtype)
 
-        use_mega = (
-            self.draft_mega_wv is not None
-            and self.draft_mega_q_b is not None
-            and forward_batch.forward_mode.is_target_verify()
-            and hidden_states.shape[0] in self._draft_mega_rows
-            and hidden_states.shape == (3 * forward_batch.batch_size, 5120)
-            and q_out is not None
-            and q_out.dtype == torch.float8_e4m3fn
-        )
-        if enable_multi_stream:
+        if joint is not None:
+            q_a, kv = joint
+
+            def store_kv():
+                self._store_block_kv(
+                    kv=kv,
+                    positions=positions,
+                    forward_batch=forward_batch,
+                    attn_backend=attn_backend,
+                    pool=pool,
+                )
+
+            if enable_multi_stream:
+                current = torch.cuda.current_stream(kv.device)
+                store_stream = self.alt_streams[0]
+                store_stream.wait_stream(current)
+                kv.record_stream(store_stream)
+                with torch.cuda.stream(store_stream):
+                    store_kv()
+                q = self._compute_q(
+                    hidden_states, positions, q_out=q_out, use_mega=use_mega, projected_q=q_a
+                )
+                current.wait_stream(store_stream)
+            else:
+                store_kv()
+                q = self._compute_q(
+                    hidden_states, positions, q_out=q_out, use_mega=use_mega, projected_q=q_a
+                )
+        elif enable_multi_stream:
             current_stream = torch.get_device_module().current_stream()
             stream_kv = self.alt_streams[0]
             stream_kv.wait_stream(current_stream)
@@ -1528,6 +1662,7 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
                 from sglang.srt.layers.ppu_dspark_wv_o import refresh_draft_mega_q_b
 
                 refresh_draft_mega_q_b(stage.self_attn)
+            stage.self_attn._refresh_joint_qkva_weights()
 
     def _assert_confidence_head_loaded(
         self, *, params_dict: dict, loaded_params: set
