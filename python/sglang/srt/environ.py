@@ -2327,6 +2327,7 @@ class Envs:
     # Experimental: quantize BF16 DSpark Draft context before fused Wv/O.
     SGLANG_OPT_PPU_DSV41_DRAFT_DEEPGEMM_WV_O = EnvBool(False)
     SGLANG_OPT_PPU_DSV41_DRAFT_MEGA_WV_O = EnvBool(False)
+    SGLANG_EXPERIMENT_PPU_DSV41_DRAFT_MHC_MATERIALIZE = EnvBool(False)
     SGLANG_OPT_USE_TILELANG_MHC_PRE = EnvBool(True)
     SGLANG_OPT_USE_TILELANG_MHC_POST = EnvBool(True)
     SGLANG_OPT_USE_FLASHINFER_MHC = EnvBool(False)
