@@ -2283,6 +2283,7 @@ class Envs:
     SGLANG_OPT_PPU_DSPARK_BF16_MARKOV_W2 = EnvBool(False)
 
     # Kernels and indexer
+    SGLANG_OPT_DSV4_Q_ONLY_ROPE_FREQ_REUSE = EnvBool(False)
     SGLANG_OPT_DEEPGEMM_HC_PRENORM = EnvBool(True)
     # Use native E4M3 QK/PV for DSV4.1 Mega prefill on SAIL with a compatible
     # FlashMLA wheel. The persistent KV cache and decode path are unchanged.
