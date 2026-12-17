@@ -1882,27 +1882,31 @@ class Engram(nn.Module):
         *,
         input_ids: torch.Tensor,
         cp_all_tokens: bool = False,
+        prepared_kv: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """x [T, hc_mult, dim]; hash_ids [T, n_hash_cols] and input_ids [T] for this
         layer."""
-        # The lookup runs first even for an idle DP-attention batch: under DP
-        # attention it is a collective every rank has to join.
-        if (
-            self.embed.staged_by_scheduler
-            and forward_batch is not None
-            and forward_batch.forward_mode.is_extend_without_speculative()
-            and is_in_breakable_cuda_graph()
-        ):
-            # Every replay stages new rows, so the lookup runs between segments.
-            emb = self.embed.new_rows(hash_ids)
-            _bcg_engram_embed(self, hash_ids, cp_all_tokens, emb)
+        if prepared_kv is None:
+            # The lookup runs first even for an idle DP-attention batch: under DP
+            # attention it is a collective every rank has to join.
+            if (
+                self.embed.staged_by_scheduler
+                and forward_batch is not None
+                and forward_batch.forward_mode.is_extend_without_speculative()
+                and is_in_breakable_cuda_graph()
+            ):
+                # Every replay stages new rows, so the lookup runs between segments.
+                emb = self.embed.new_rows(hash_ids)
+                _bcg_engram_embed(self, hash_ids, cp_all_tokens, emb)
+            else:
+                emb = self.embed_rows(hash_ids, forward_batch, cp_all_tokens)
+            if x.shape[0] == 0:
+                # Nothing to gate, and the MXFP8 quantize behind wkv rejects an
+                # empty M.
+                return x
+            kv, _ = self.wkv(emb.flatten(-2))
         else:
-            emb = self.embed_rows(hash_ids, forward_batch, cp_all_tokens)
-        if x.shape[0] == 0:
-            # Nothing to gate, and the MXFP8 quantize behind wkv rejects an
-            # empty M.
-            return x
-        kv, _ = self.wkv(emb.flatten(-2))
+            kv = prepared_kv
         if (
             envs.SGLANG_OPT_ENGRAM_HOST.get()
             and self.embed._shared
@@ -1925,6 +1929,15 @@ class Engram(nn.Module):
             self.clamp_value,
             image_ids,
             self.image_token_id,
+        )
+
+    def supports_wkv_lookahead(self) -> bool:
+        # The PPU lookahead is qualified for GPU peer_read and BF16 WKV.
+        peer = self.embed.peer
+        return (
+            type(peer) is _PeerShards
+            and peer.ready
+            and isinstance(self.wkv, _PPUEngramWKV)
         )
 
     def embed_rows(
