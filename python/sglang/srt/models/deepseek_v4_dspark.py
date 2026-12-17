@@ -192,7 +192,7 @@ class DSparkAttention(MqaAttentionBase):
         self._multi_stream_bs_limit = 128 if get_platform().is_blackwell else 64
         self._joint_qkva_enabled = (
             _is_sail and self.is_dsv41 and self.attn_tp_size == 1
-            and os.environ.get("SGLANG_EXPERIMENT_PPU_DSV41_DRAFT_QKVA_PACK") == "1"
+            and os.environ.get("SGLANG_EXPERIMENT_PPU_DSV41_DRAFT_QKVA_PACK", "1") == "1"
         )
         self._joint_qkva_weight = None
         self._joint_qkva_store_stream = None
