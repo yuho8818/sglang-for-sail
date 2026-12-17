@@ -141,6 +141,21 @@ class DsparkDraftSampler:
         )
         self._w2_row_cache = None
         self._w2_cache_weight = None
+        self._anchor_w2_stream = None
+        if (
+            not force_topk
+            and is_sail()
+            and envs.SGLANG_OPT_USE_MULTI_STREAM_OVERLAP.get()
+            and envs.SGLANG_DSPARK_ENABLE_MULTI_STREAM.get()
+            and envs.SGLANG_EXPERIMENT_PPU_DSV41_DRAFT_ANCHOR_W2_OVERLAP.get()
+        ):
+            from sglang.srt.models.deepseek_v4_dspark import DSparkV4MarkovHead
+
+            if (
+                type(self.markov_head) is DSparkV4MarkovHead
+                and self.markov_head._is_dsv41
+            ):
+                self._anchor_w2_stream = torch.cuda.Stream(device=device)
         self.gamma = int(gamma)
         self.sample_from_anchor = bool(model.sample_from_anchor)
         self.query_token_num = self.gamma if self.sample_from_anchor else self.gamma + 1
@@ -413,7 +428,21 @@ class DsparkDraftSampler:
         return (self._w2_row_cache, weight) if get_is_capture_mode() else None
 
     def _markov_block(self, model_hidden, sample_hidden, anchor, bs: int):
+        first_bias = None
+        stream = self._anchor_w2_stream
+        if bs == 64 and stream is not None and self._markov_walker is None:
+            # V4.1 determines the first W2 bias from the anchor alone.
+            current = torch.cuda.current_stream()
+            stream.wait_stream(current)
+            anchor.record_stream(stream)
+            with torch.cuda.stream(stream):
+                first_bias, _ = self.markov_head.step_bias(
+                    anchor.long(), hidden_states=None, state=None
+                )
         base_logits, confidence_features = self.model.compute_base_logits(model_hidden)
+        if first_bias is not None:
+            current.wait_stream(stream)
+            first_bias.record_stream(current)
         base_logits = base_logits.view(bs, self.gamma, -1)
         # bs is the padded graph bucket, a Python int: fixed per captured graph.
         if self._markov_walker is not None and self._markov_walker.supports(bs):
@@ -457,6 +486,7 @@ class DsparkDraftSampler:
             if self.compact_probs is None
             else self.compact_probs.take(slice(bs)),
             cached_bias=cached_bias,
+            first_bias=first_bias,
         )
         self.out[: draft_tokens.numel()].copy_(draft_tokens.reshape(-1))
         return draft_tokens, confidence_features
