@@ -247,6 +247,7 @@ def _draft_step(
     *,
     hidden_states: Optional[torch.Tensor],
     state: Optional[torch.Tensor],
+    precomputed_bias: Optional[torch.Tensor],
     temperatures: torch.Tensor,
     noise: DraftNoise,
     step: int,
@@ -272,12 +273,11 @@ def _draft_step(
     project = getattr(markov_head, "step_corrected_logits", None)
     if force_topk and compact_out is not None and project is not None:
         corrected = project(prev_tokens, base_logits)
-    if corrected is None:
+    bias = precomputed_bias
+    if corrected is None and bias is None:
         bias, state = markov_head.step_bias(
             prev_tokens, hidden_states=hidden_states, state=state
         )
-    else:
-        bias = None
     shard = markov_head.vocab_shard
     if force_topk:
         assert shard is None and (logits_out is not None or compact_out is not None)
@@ -342,6 +342,7 @@ def draft_markov_block(
     top_ks: Optional[torch.Tensor] = None,
     top_ps: Optional[torch.Tensor] = None,
     compact_out: Optional[CompactDraftProbs] = None,
+    first_bias: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Return the drafted tokens and, for legacy sampling, the step logits.
 
@@ -349,6 +350,7 @@ def draft_markov_block(
     instead of retaining dense step logits. A greedy draft keeps neither.
     """
     bs, gamma = base_logits.shape[:2]
+    assert first_bias is None or not force_topk
     if compact_out is not None:
         assert force_topk and not (preselect_topk or greedy_draft or sharded_accept)
         assert logits_out is None
@@ -392,6 +394,7 @@ def draft_markov_block(
             base_logits[:, step],
             hidden_states=None if draft_hidden is None else draft_hidden[:, step],
             state=state,
+            precomputed_bias=first_bias if step == 0 else None,
             temperatures=step_temperatures,
             noise=noise,
             step=step,
