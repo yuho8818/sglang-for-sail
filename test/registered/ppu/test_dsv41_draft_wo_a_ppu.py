@@ -72,5 +72,20 @@ class TestDSV41DraftWoA(CustomTestCase):
                 )
 
 
+    def test_disabled_token_major_uses_fallback(self):
+        kw = dict(device="cuda", dtype=torch.bfloat16)
+        x = torch.empty((192, 8, 4096), **kw)
+        w = torch.empty((8, 1024, 4096), **kw)
+        with dspark.envs.SGLANG_OPT_PPU_DSPARK_WO_TOKEN_MAJOR.override(False), patch.object(
+            dspark, "_apply_wo_a_bf16_matmul"
+        ) as fallback:
+            result = dspark._apply_dspark_wo_a(
+                x, w, is_dsv41=True, is_decode=False, is_target_verify=True
+            )
+        self.assertIs(result, fallback.return_value)
+        fallback.assert_called_once_with(
+            x, w, is_decode=False, is_target_verify=True, fast_path=True
+        )
+
 if __name__ == "__main__":
     unittest.main()

@@ -104,6 +104,7 @@ def _apply_dspark_wo_a(
     # Store [T,G,R] directly so flattening for wo_b does not need a layout copy.
     if (
         _is_sail
+        and envs.SGLANG_OPT_PPU_DSPARK_WO_TOKEN_MAJOR.get()
         and is_dsv41
         and is_target_verify
         and o.is_cuda
