@@ -1,4 +1,4 @@
-"""Build the optional PPU Device Engram WKV row-cache kernel."""
+"""Build an optional PPU DSV4.1 row-cache kernel."""
 
 import argparse
 import importlib.util
@@ -7,19 +7,24 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+KERNELS = {
+    "engram-wkv-row-cache": "embeddings",
+    "markov-cache-w2": "speculative/dspark",
+}
+
 
 def main() -> None:
     kernels = Path(__file__).resolve().parents[1] / "python/sglang/kernels"
-    filename = "engram-wkv-row-cache.hgbin"
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--kernel", choices=KERNELS, default="engram-wkv-row-cache")
     parser.add_argument(
         "--sdk", type=Path, default=os.environ.get("PPU_SDK", "/usr/local/PPU_SDK")
     )
     parser.add_argument("--deepgemm-include", type=Path)
-    parser.add_argument(
-        "--output", type=Path, default=kernels / "ops" / "embeddings" / filename
-    )
+    parser.add_argument("--output", type=Path)
     args = parser.parse_args()
+    filename = f"{args.kernel}.hgbin"
+    output = args.output or kernels / "ops" / KERNELS[args.kernel] / filename
     include = args.deepgemm_include
     if include is None:
         spec = importlib.util.find_spec("deep_gemm")
@@ -27,14 +32,15 @@ def main() -> None:
             parser.error("install PPU DeepGEMM or pass --deepgemm-include")
         include = Path(spec.origin).resolve().parent / "include"
     hgcc = args.sdk / "bin/hgcc"
-    if not hgcc.is_file() or not (
-        include / "deep_gemm/impls/bf16_gemm_cute_free.cuh"
-    ).is_file():
+    if (
+        not hgcc.is_file()
+        or not (include / "deep_gemm/impls/bf16_gemm_cute_free.cuh").is_file()
+    ):
         parser.error("missing hgcc or matching PPU DeepGEMM headers")
 
-    source = kernels / "jit/csrc/deepseek_v4/engram-wkv-row-cache.cu"
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=args.output.parent) as temp:
+    source = kernels / "jit/csrc/deepseek_v4" / f"{args.kernel}.cu"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output.parent) as temp:
         artifact = Path(temp) / filename
         subprocess.run(
             [
@@ -65,8 +71,8 @@ def main() -> None:
             ],
             check=True,
         )
-        artifact.replace(args.output)
-    print(args.output)
+        artifact.replace(output)
+    print(output)
 
 
 if __name__ == "__main__":
