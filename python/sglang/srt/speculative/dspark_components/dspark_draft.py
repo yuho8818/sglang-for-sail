@@ -331,6 +331,7 @@ def draft_markov_block(
     force_topk: int = 0,
     preselect_topk: bool = False,
     first_bias: Optional[torch.Tensor] = None,
+    cached_bias=None,
     top_ks: Optional[torch.Tensor] = None,
     top_ps: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
@@ -372,13 +373,18 @@ def draft_markov_block(
         return torch.stack(draft_tokens, dim=1), logits_out
     state = markov_head.init_state(draft_hidden)
     for step in range(gamma):
+        bias = first_bias if step == 0 else None
+        if step > 0 and cached_bias is not None:
+            cache, weight = cached_bias
+            latent = markov_head.get_prev_embeddings(prev_tokens).to(weight.dtype)
+            bias, _ = cache.project(prev_tokens, latent, weight)
         prev_tokens, state = _draft_step(
             markov_head,
             prev_tokens,
             base_logits[:, step],
             hidden_states=None if draft_hidden is None else draft_hidden[:, step],
             state=state,
-            precomputed_bias=first_bias if step == 0 else None,
+            precomputed_bias=bias,
             temperatures=step_temperatures,
             noise=noise,
             step=step,
