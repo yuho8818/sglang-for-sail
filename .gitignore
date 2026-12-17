@@ -277,6 +277,7 @@ test/registered/xpu/test_nvidia_nemotron_3_nano.py
 *.ply
 *.npz
 artifacts/
+/python/sglang/kernels/ops/speculative/dspark/markov-cache-w2.hgbin
 .claude/scheduled_tasks.lock
 .humanize/
 
