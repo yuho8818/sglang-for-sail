@@ -22,11 +22,10 @@ from typing import (
     Union,
 )
 
+import sglang.srt.models.deepseek_v2 as deepseek_v2
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-
-import sglang.srt.models.deepseek_v2 as deepseek_v2
 from sglang.kernels.ops.attention.dsv4 import (
     fused_norm_rope_inplace,
     fused_q_norm_rope,
@@ -387,7 +386,6 @@ def _flashinfer_hc_pre(
     sinkhorn_iters: int,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     from flashinfer.mhc import mhc_pre_big_fuse
-
     from sglang.srt.layers.deep_gemm_wrapper.entrypoint import tf32_hc_prenorm_gemm
 
     num_tokens, hc_mult, hidden_size = x.shape
@@ -7063,6 +7061,8 @@ def _clone_if_runai_streamed_tensor(tensor: torch.Tensor) -> torch.Tensor:
 
 def _dequant_fp8_wo_a_streaming(
     weights: Iterable[Tuple[str, torch.Tensor]],
+    *,
+    on_pair: Optional[Callable[[str, torch.Tensor, torch.Tensor], None]] = None,
 ) -> Iterable[Tuple[str, torch.Tensor]]:
     pending: dict[str, dict[str, torch.Tensor]] = {}
     emitted = False
@@ -7075,6 +7075,8 @@ def _dequant_fp8_wo_a_streaming(
             if scale is not None:
                 pending.pop(prefix, None)
                 emitted = True
+                if on_pair is not None:
+                    on_pair(name, tensor, scale)
                 yield name, _dequant(tensor, scale)
             else:
                 bucket["weight"] = _clone_if_runai_streamed_tensor(tensor)
@@ -7095,6 +7097,8 @@ def _dequant_fp8_wo_a_streaming(
             if weight is not None:
                 pending.pop(prefix, None)
                 emitted = True
+                if on_pair is not None:
+                    on_pair(prefix + ".weight", weight, tensor)
                 yield prefix + ".weight", _dequant(weight, tensor)
             else:
                 bucket["scale"] = _clone_if_runai_streamed_tensor(tensor)
