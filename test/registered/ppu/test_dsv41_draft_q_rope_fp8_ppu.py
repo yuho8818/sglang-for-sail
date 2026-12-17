@@ -1,6 +1,7 @@
 """Bitwise parity for Draft BF16 RoPE followed by direct E4M3FN output."""
 
 import unittest
+from unittest.mock import patch
 
 import torch
 
@@ -65,6 +66,25 @@ class TestDraftQRopeFP8(CustomTestCase):
             torch.equal(baseline.view(torch.uint8), fused.view(torch.uint8))
         )
 
+
+    def test_disabled_direct_write_uses_two_stage_path(self):
+        from sglang.kernels.ops.attention.dsv4 import norm_rope
+        from sglang.srt.environ import envs
+
+        x = torch.ones((1, 64, 512), dtype=torch.bfloat16, device="cuda")
+        freqs = torch.ones((1, 32), dtype=torch.complex64, device="cuda")
+        pos = torch.zeros((1,), dtype=torch.int64, device="cuda")
+        baseline = torch.empty_like(x, dtype=torch.float8_e4m3fn)
+        output = torch.empty_like(baseline)
+        fused_q_norm_rope(x, baseline, None, freqs, pos)
+
+        with envs.SGLANG_OPT_PPU_DSPARK_Q_ROPE_FP8.override(False), patch.object(
+            norm_rope, "_jit_main_q_norm_rope_module", wraps=norm_rope._jit_main_q_norm_rope_module
+        ) as load:
+            fused_q_norm_rope(x, output, None, freqs, pos, allow_direct_fp8=True)
+
+        load.assert_called_once_with(torch.bfloat16, 512, 64, False)
+        self.assertTrue(torch.equal(output.view(torch.uint8), baseline.view(torch.uint8)))
 
 if __name__ == "__main__":
     unittest.main()
