@@ -668,6 +668,7 @@ class Envs:
     SGLANG_EXPERIMENT_PPU_DSV41_DRAFT_MARKOV_W2_CACHE = EnvBool(False)
     SGLANG_EXPERIMENT_PPU_DSV41_DRAFT_MARKOV_W2_COMPACT_CACHE = EnvBool(False)
     SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD = EnvBool(True)
+    SGLANG_EXPERIMENT_PPU_DSV41_DRAFT_ANCHOR_W2_OVERLAP = EnvBool(False)
     # Route-local opt-out for the DSpark Markov w2 SAIL DeepGEMM BF16 projection
     # (project_bias and TP-sharded step_bias); set to 0 to keep F.linear.
     SGLANG_SAIL_OPT_DSPARK_MARKOV_W2_DEEPGEMM = EnvBool(_default_sail)
