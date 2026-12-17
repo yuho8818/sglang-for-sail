@@ -117,7 +117,10 @@ from sglang.srt.utils.device import async_h2d, is_sail
 from sglang.srt.utils.log_utils import log_info_on_rank0
 
 if TYPE_CHECKING:
-    from sglang.srt.model_executor.model_runner import ModelRunner, SamplingPrewarmResult
+    from sglang.srt.model_executor.model_runner import (
+        ModelRunner,
+        SamplingPrewarmResult,
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -1338,12 +1341,38 @@ class DSparkWorkerV2(BaseSpecWorker):
                     and self._verify_planner.mode_value == "static"
                 ):
                     self._verify_epilogue.begin_static_step(bs, fold_eligible)
+                allow_greedy_top1 = (
+                    is_sail()
+                    and envs.SGLANG_EXPERIMENT_PPU_DSV41_VERIFY_GREEDY_TOP1.get()
+                    and not self._force_topk
+                    and not self._draft_force_topk
+                    and bs == 64
+                    and self.verify_num_draft_tokens == 4
+                    and self._verify_planner.mode_value == "static"
+                    and self._verify_epilogue is None
+                    and not batch.return_logprob
+                    and not batch.has_grammar
+                    and (
+                        sampling_info is None
+                        or (
+                            sampling_info.is_all_greedy
+                            and not sampling_info.has_watermark_candidates
+                            and sampling_info.sampling_mask_batch_indices is None
+                        )
+                    )
+                    and simulate_bonus_sampling_info is None
+                    and verify_logits_adjustments_are_noop(sampling_info)
+                    and not envs.SGLANG_DSPARK_DEBUG_CONFIDENCE_METRICS.get()
+                    and not self._observers._sts_collect_path
+                    and self._observers._block_accept_recorder is None
+                )
                 target_verify = self._verify_executor.run_non_compact(
                     batch=batch,
                     draft_input=draft_input,
                     verify_ids_2d=verify_ids_2d,
                     verify_window=verify_window,
                     sampling_info=sampling_info,
+                    allow_greedy_top1=allow_greedy_top1,
                 )
                 hidden_strided = None
         logits_output = target_verify.logits_output
@@ -1379,6 +1408,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             not folded_accept
             and can_run_cuda_graph
             and not run_compact
+            and target_verify.greedy_ids is None
             and self._sampling_graph_eligible(
                 batch=batch,
                 proposal_folded=proposal.folded,
@@ -1412,6 +1442,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 draft_tokens=draft_tokens,
                 simulate_bonus_sampling_info=simulate_bonus_sampling_info,
                 force_topk=self._force_topk,
+                greedy_ids=target_verify.greedy_ids,
             )
         if proposal.acceptance_features is not None and self._simulate_acc_len <= 0:
             self._observe_acceptance(
