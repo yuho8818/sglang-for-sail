@@ -1,4 +1,4 @@
-"""Build an optional PPU DSV4.1 row-cache kernel."""
+"""Build an optional PPU DSV4.1 native kernel."""
 
 import argparse
 import importlib.util
@@ -10,6 +10,7 @@ from pathlib import Path
 KERNELS = {
     "engram-wkv-row-cache": "embeddings",
     "markov-cache-w2": "speculative/dspark",
+    "verify-head-top1": "gemm",
 }
 
 

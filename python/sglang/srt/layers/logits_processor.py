@@ -78,6 +78,7 @@ from sglang.srt.utils.device import (
     is_hip,
     is_npu,
     is_pin_memory_available,
+    is_sail,
     use_intel_amx_backend,
 )
 
@@ -246,6 +247,7 @@ class LogitsProcessorOutput:
     # When set, next_token_logits is this rank's [#seq, V / tp] vocabulary shard,
     # laid out as this VocabShard describes.
     next_token_logits_vocab_shard: Optional[Any] = None
+    verify_greedy_ids: Optional[torch.Tensor] = None
 
     # Post-norm last-layer hidden states of every token, kept under full capture
     # when `hidden_states` holds the aux hidden states
@@ -787,6 +789,26 @@ class LogitsProcessor(nn.Module):
                     last_hidden_states=last_hidden_states_to_store,
                     mm_input_embeds=logits_metadata.mm_input_embeds,
                 )
+            if (
+                is_sail()
+                and envs.SGLANG_EXPERIMENT_PPU_DSV41_VERIFY_GREEDY_TOP1.get()
+                and not envs.SGLANG_DSPARK_FORCE_TOPK.get()
+                and not envs.SGLANG_DSPARK_DRAFT_FORCE_TOPK.get()
+            ):
+                from sglang.kernels.ops.gemm.verify_greedy_top1 import try_head
+
+                greedy_head = try_head(
+                    self, pruned_states, lm_head, logits_metadata, sample_indices
+                )
+                if greedy_head is not None:
+                    logits, greedy_ids = greedy_head
+                    return LogitsProcessorOutput(
+                        next_token_logits=logits,
+                        verify_greedy_ids=greedy_ids,
+                        hidden_states=hidden_states_to_store,
+                        last_hidden_states=last_hidden_states_to_store,
+                        mm_input_embeds=logits_metadata.mm_input_embeds,
+                    )
             # Compute logits for both input and sampled tokens.
             beam_normalizer = None
             if self.beam_trie_output_head is None:
@@ -1481,13 +1503,18 @@ class LogitsProcessor(nn.Module):
                 and hidden_states.dtype == lm_head.weight.dtype
                 and hidden_states.dtype in (torch.float16, torch.bfloat16)
             )
-            if envs.SGLANG_OPT_PPU_DSV41_BF16_LM_HEAD.get() and self.rl_on_policy_target is None:
+            if (
+                envs.SGLANG_OPT_PPU_DSV41_BF16_LM_HEAD.get()
+                and self.rl_on_policy_target is None
+            ):
                 from sglang.kernels.ops.gemm.ppu_bf16_projection import (
                     try_ppu_bf16_lm_head,
                 )
 
                 output_dtype = (
-                    torch.float32 if self.use_fp32_lm_head or self.use_fp32_lm_head_output else torch.bfloat16
+                    torch.float32
+                    if self.use_fp32_lm_head or self.use_fp32_lm_head_output
+                    else torch.bfloat16
                 )
                 result = try_ppu_bf16_lm_head(
                     hidden_states,
