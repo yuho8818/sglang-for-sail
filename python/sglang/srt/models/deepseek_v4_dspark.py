@@ -8,8 +8,6 @@ from typing import Iterable, List, Optional, Tuple
 import msgspec
 import torch
 import torch.nn.functional as F
-from torch import nn
-
 from sglang.kernels.ops.attention.dsv4 import fused_q_norm_rope, fused_rope_inplace
 from sglang.kernels.ops.speculative.dspark.dspark_draft_model import CommitKvProj
 from sglang.srt.configs.deepseek_v4 import DeepSeekV4Config
@@ -77,6 +75,7 @@ from sglang.srt.speculative.dspark_components.dspark_config import (
 )
 from sglang.srt.utils import is_gfx1250_supported, is_npu
 from sglang.srt.utils.device import is_sail
+from torch import nn
 
 logger = logging.getLogger(__name__)
 
@@ -124,6 +123,28 @@ class DSparkAttention(MqaAttentionBase):
             wo_b_reduce_results=True,
             rope_original_seq_len=0,
         )
+        self.register_buffer("draft_wv_fp8", None, persistent=False)
+        self.register_buffer("draft_wv_scale", None, persistent=False)
+        self.register_buffer("draft_mega_wv", None, persistent=False)
+        self.register_buffer("draft_mega_q_b", None, persistent=False)
+        self.register_buffer("draft_mega_q_b_scale", None, persistent=False)
+        draft_mega_rope = None
+        self._draft_mega_rows = ()
+        if (
+            _is_sail
+            and self.is_dsv41
+            and self.attn_tp_size == 1
+            and get_platform().device_sm == 89
+            and not self.q_head_norm
+            and envs.SGLANG_OPT_PPU_DSV41_DRAFT_DEEPGEMM_WV_O.get()
+            and envs.SGLANG_OPT_PPU_DSV41_DRAFT_MEGA_WV_O.get()
+        ):
+            from sglang.kernels.ops.attention.dsv4.rope import precompute_cos_sin_table
+            from sglang.srt.layers.ppu_dspark_wv_o import DRAFT_MEGA_ROWS
+
+            self._draft_mega_rows = DRAFT_MEGA_ROWS
+            draft_mega_rope = precompute_cos_sin_table(**self.rope_kwargs)
+        self.register_buffer("draft_mega_rope", draft_mega_rope, persistent=False)
         # wo_b defaults to an all-TP-group reduce; when attn_tp < tp (prefill CP
         # with attn_cp > 1, or DP attention) o is only sharded over attn_tp, so the
         # reduce must run over the attn_tp group or it wrongly sums the CP/DP
@@ -196,12 +217,20 @@ class DSparkAttention(MqaAttentionBase):
 
     def _compute_q(
         self,
-        x: torch.Tensor,
+        x: torch.Tensor | Tuple[torch.Tensor, torch.Tensor, torch.dtype],
         positions: torch.Tensor,
         q_out: Optional[torch.Tensor] = None,
+        *,
+        use_mega: bool = False,
     ) -> torch.Tensor:
         q, _ = self.wq_a(x)
         q = self.q_norm(q)
+        if use_mega:
+            from sglang.srt.layers.ppu_dspark_wv_o import project_draft_mega_q_b
+
+            packed = project_draft_mega_q_b(self, q)
+            if packed is not None:
+                return packed.view(-1, self.n_local_heads, self.head_dim)
         q, _ = self.wq_b(q)
         q = q.view(-1, self.n_local_heads, self.head_dim)
         if not self.q_head_norm:
@@ -229,7 +258,6 @@ class DSparkAttention(MqaAttentionBase):
             fused_q_norm_rope(q, q_out, self.eps, self.freqs_cis, positions)
             return q_out
         import torch_npu
-
         from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE
 
         q = torch_npu.npu_rms_norm(q, self._q_post_norm_weight, self.eps)[0]
@@ -315,6 +343,15 @@ class DSparkAttention(MqaAttentionBase):
             x_q, x_scale = sglang_per_token_quant_fp8(hidden_states.contiguous())
             x_proj = (x_q, x_scale, hidden_states.dtype)
 
+        use_mega = (
+            self.draft_mega_wv is not None
+            and self.draft_mega_q_b is not None
+            and forward_batch.forward_mode.is_target_verify()
+            and hidden_states.shape[0] in self._draft_mega_rows
+            and hidden_states.shape == (3 * forward_batch.batch_size, 5120)
+            and q_out is not None
+            and q_out.dtype == torch.float8_e4m3fn
+        )
         if enable_multi_stream:
             current_stream = torch.get_device_module().current_stream()
             stream_kv = self.alt_streams[0]
@@ -331,7 +368,7 @@ class DSparkAttention(MqaAttentionBase):
                     attn_backend=attn_backend,
                     pool=pool,
                 )
-            q = self._compute_q(x_proj, positions, q_out=q_out)
+            q = self._compute_q(x_proj, positions, q_out=q_out, use_mega=use_mega)
             current_stream.wait_stream(stream_kv)
         else:
             kv = self.kv_proj_only(x_proj)
@@ -342,12 +379,24 @@ class DSparkAttention(MqaAttentionBase):
                 attn_backend=attn_backend,
                 pool=pool,
             )
-            q = self._compute_q(x_proj, positions, q_out=q_out)
+            q = self._compute_q(x_proj, positions, q_out=q_out, use_mega=use_mega)
 
         if q_padded is not None:
             q = q_padded
         attn_sink = self.attn_sink if _is_sail else self._local_attn_sink()
 
+        if use_mega and q.dtype == torch.bfloat16:
+            from sglang.srt.layers.ppu_dspark_wv_o import try_draft_mega_wv_o
+
+            direct = try_draft_mega_wv_o(
+                self, attn_backend, pool, q, positions, attn_sink
+            )
+            if direct is not None:
+                return direct
+            # Fall back to the head-major, pre-rotated Q expected by FlashMLA.
+            unpacked = q.view(-1, 32, 64, 16).transpose(1, 2).contiguous().view_as(q)
+            fused_q_norm_rope(unpacked, q_out, None, self.freqs_cis, positions)
+            q = q_out
         o = attn_backend.forward(
             q=q,
             k=kv,
@@ -390,6 +439,16 @@ class DSparkAttention(MqaAttentionBase):
             self.n_local_groups,
             o.shape[1] * o.shape[2] // self.n_local_groups,
         )
+        # DSpark uses TARGET_VERIFY mode for its own local proposal forward.
+        if (
+            self.draft_wv_fp8 is not None
+            and forward_batch.forward_mode.is_target_verify()
+        ):
+            from sglang.srt.layers.ppu_dspark_wv_o import try_draft_wv_o
+
+            fused = try_draft_wv_o(self, o)
+            if fused is not None:
+                return fused
         wo_a = self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1)
         if not _is_npu:
             o = _apply_wo_a_bf16_matmul(
@@ -1137,7 +1196,30 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         params_dict = dict(self.named_parameters())
         loaded_params = set()
 
-        weights = _dequant_fp8_wo_a_streaming(weights)
+        retained_pairs = set()
+        if (
+            _is_sail
+            and envs.SGLANG_OPT_PPU_DSV41_DRAFT_DEEPGEMM_WV_O.get()
+            and get_platform().device_sm == 89
+        ):
+            from sglang.srt.layers.ppu_dspark_wv_o import retain_draft_wv
+
+            draft_wv_modules = {
+                f"stages.{i}.self_attn.wo_a.weight": stage.self_attn
+                for i, stage in enumerate(self.stages)
+                if stage.self_attn.is_dsv41 and stage.self_attn.attn_tp_size == 1
+            }
+
+            def on_pair(name, weight, scale):
+                mapped = self._remap_dspark_weight_name(name)
+                attn = draft_wv_modules.get(mapped)
+                if attn is not None and retain_draft_wv(attn, weight, scale):
+                    retained_pairs.add(mapped)
+
+            weights = _dequant_fp8_wo_a_streaming(weights, on_pair=on_pair)
+        else:
+            draft_wv_modules = {}
+            weights = _dequant_fp8_wo_a_streaming(weights)
         n_routed_experts = _dspark_stage_config(self.config).n_routed_experts
 
         stacked_params_mapping = DEEPSEEK_V4_STACKED_PARAMS_MAPPING
@@ -1214,6 +1296,16 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
                             "DSpark V4 draft: unexpected weight %r -> %r", name, mapped
                         )
                         continue
+                    attn = draft_wv_modules.get(mapped)
+                    if (
+                        attn is not None
+                        and attn.draft_wv_fp8 is not None
+                        and mapped not in retained_pairs
+                    ):
+                        raise ValueError(
+                            "Cannot reload fused Draft Wv without matching FP8 codes "
+                            "and per-channel scales; restart or disable Draft Wv/O fusion."
+                        )
                     param = params_dict[mapped]
                     weight_loader = getattr(
                         param, "weight_loader", default_weight_loader
@@ -1232,6 +1324,10 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             cache.reset()
         for stage in self.stages:
             stage.refresh_mhc_norm_weight_cache()
+            if stage.self_attn.draft_mega_rope is not None:
+                from sglang.srt.layers.ppu_dspark_wv_o import refresh_draft_mega_q_b
+
+                refresh_draft_mega_q_b(stage.self_attn)
 
     def _assert_confidence_head_loaded(
         self, *, params_dict: dict, loaded_params: set
