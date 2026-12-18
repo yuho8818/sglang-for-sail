@@ -56,11 +56,16 @@ class TestDraftW2Cache(CustomTestCase):
             return F.embedding(ids, weight)
 
         cache = w2.MarkovW2Cache(DEVICE, w2.W2Kernel())
+        direct_cache = w2.MarkovW2Cache(DEVICE, cache.kernel)
+        base = torch.full((w2.ROWS, w2.VOCAB), 0.25, device=DEVICE)
         cache.project(tokens, embed, weight)
+        direct_cache.project_logits(tokens, embed, weight, base)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             output, miss = cache.project(tokens, embed, weight)
+            logits = direct_cache.project_logits(tokens, embed, weight, base)
         cache.reset()
+        direct_cache.reset()
 
         def check(expected_miss):
             graph.replay()
@@ -70,6 +75,11 @@ class TestDraftW2Cache(CustomTestCase):
             expected[~valid] = 0
             self.assertEqual(miss.item(), expected_miss)
             torch.testing.assert_close(output, expected, atol=0, rtol=0)
+            torch.testing.assert_close(logits, base + expected.float(), atol=0, rtol=0)
+            for field in ("mapping", "keys", "cursor"):
+                torch.testing.assert_close(
+                    getattr(direct_cache, field), getattr(cache, field), atol=0, rtol=0
+                )
 
         check(w2.ROWS)
         check(0)
@@ -205,6 +215,136 @@ class TestDraftW2Cache(CustomTestCase):
             )
             self.assertEqual(
                 sampler._noise.offset.item(), reference._noise.offset.item()
+            )
+
+    @torch.inference_mode()
+    def test_b64_compact_force_topk_cache_is_opt_in(self):
+        flag = envs.SGLANG_EXPERIMENT_PPU_DSV41_DRAFT_MARKOV_W2_COMPACT_CACHE
+        self.assertIs(flag.default, False)
+        with envs.SGLANG_DSPARK_OPT_MARKOV_W2_BF16.override(True):
+            head = DSparkV4MarkovHead(
+                vocab_size=w2.VOCAB, markov_rank=w2.HIDDEN, is_dsv41=True
+            ).to(DEVICE)
+        head.markov_w1 = torch.nn.Embedding(
+            w2.VOCAB, w2.HIDDEN, device=DEVICE, dtype=torch.bfloat16
+        )
+        head.markov_w1.weight.fill_(1 / 64)
+        head.markov_w2.weight.fill_(1 / 64)
+        head._tp_shard = MarkovW2ShardGeometry(
+            tp_size=1,
+            org_vocab_start=0,
+            org_vocab_end=w2.VOCAB,
+            num_embeddings_per_partition=w2.VOCAB,
+            num_embeddings_padded=w2.VOCAB,
+        )
+        gamma = 3
+        # Unique FP32 scores keep this test independent of the Top-K tie policy.
+        row = -torch.arange(w2.VOCAB, device=DEVICE, dtype=torch.float32) / 256
+        base = row.repeat(w2.ROWS * gamma, 1)
+        hidden = torch.zeros(w2.ROWS * gamma, 1, device=DEVICE)
+        ids = torch.arange(w2.ROWS * gamma, device=DEVICE, dtype=torch.int64)
+        model = SimpleNamespace(
+            markov_head=head,
+            confidence_head=None,
+            sample_from_anchor=True,
+            lm_head=SimpleNamespace(org_vocab_size=w2.VOCAB),
+            compute_base_logits=lambda hidden: (base, None),
+            draft_expert_layout=None,
+            stages=(),
+        )
+        sampling = SimpleNamespace(
+            temperatures=torch.full((w2.ROWS,), 0.3, device=DEVICE),
+            top_ks=torch.ones(w2.ROWS, device=DEVICE, dtype=torch.int32),
+            top_ps=torch.full((w2.ROWS,), 0.95, device=DEVICE),
+        )
+
+        def build(compact=True, preselect=False):
+            sampler = DsparkDraftSampler(
+                model=model,
+                gamma=gamma,
+                max_bs=w2.ROWS,
+                device=DEVICE,
+                noise=DraftNoise(
+                    key=41, offset=torch.zeros(1, device=DEVICE, dtype=torch.int64)
+                ),
+                tp_sync=SimpleNamespace(sync=lambda site, value: value),
+                greedy_draft=False,
+                force_topk=1024,
+                compact_draft_probs=compact,
+                preselect_topk=preselect,
+            )
+            sampler.stage_sampling_params(bs=w2.ROWS, sampling_info=sampling)
+            return sampler
+
+        with (
+            flag.override(False),
+            envs.SGLANG_EXPERIMENT_PPU_DSV41_DRAFT_MARKOV_W2_CACHE.override(True),
+        ):
+            off = build()
+        with flag.override(True):
+            on = build()
+            self.assertFalse(build(compact=False)._w2_row_cache_enabled)
+            self.assertFalse(build(compact=False, preselect=True)._w2_row_cache_enabled)
+        self.assertFalse(off._w2_row_cache_enabled)
+        self.assertTrue(on._w2_row_cache_enabled)
+
+        with (
+            get_parallel().override(attn_tp_size=1),
+            mock.patch(
+                "sglang.kernels.ops.gemm.ppu_b64_dispatch.ppu_b64_cu_count",
+                return_value=36,
+            ),
+            mock.patch.object(capture_mode, "is_capture_mode", True),
+        ):
+            with (
+                mock.patch.object(off, "_get_w2_cache") as no_cache,
+                mock.patch.object(
+                    head, "step_corrected_logits", wraps=head.step_corrected_logits
+                ) as original_w2,
+            ):
+                off(hidden, ids)
+                off_graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(off_graph):
+                    off(hidden, ids)
+                no_cache.assert_not_called()
+                self.assertEqual(original_w2.call_count, 6)
+            on(hidden, ids)
+            cache = on._w2_row_cache
+            self.assertIsNotNone(cache)
+            on_graph = torch.cuda.CUDAGraph()
+            with (
+                mock.patch.object(
+                    cache, "project_logits", wraps=cache.project_logits
+                ) as direct,
+                torch.cuda.graph(on_graph),
+            ):
+                on(hidden, ids)
+            self.assertEqual(direct.call_count, 2)
+
+        cache.reset()
+        for phase in ("cold", "warm", "reload"):
+            if phase == "reload":
+                ids.add_(3)
+                base.copy_(row.roll(7).expand_as(base))
+                head.markov_w2.weight.neg_()
+                DeepseekV4ForCausalLMDSpark.post_load_weights(model)
+                self.assertTrue(torch.all(cache.keys < 0))
+            off._noise.offset.zero_()
+            on._noise.offset.zero_()
+            off_graph.replay()
+            on_graph.replay()
+            torch.testing.assert_close(on.out, off.out, atol=0, rtol=0)
+            off_ids, off_order = off.compact_probs.token_ids.sort(dim=-1)
+            on_ids, on_order = on.compact_probs.token_ids.sort(dim=-1)
+            torch.testing.assert_close(on_ids, off_ids, atol=0, rtol=0)
+            torch.testing.assert_close(
+                on.compact_probs.probs.gather(-1, on_order),
+                off.compact_probs.probs.gather(-1, off_order),
+                atol=0,
+                rtol=0,
+            )
+            torch.testing.assert_close(
+                on._noise.offset, off._noise.offset, atol=0, rtol=0
             )
 
 

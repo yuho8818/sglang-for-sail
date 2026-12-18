@@ -248,6 +248,7 @@ def _draft_step(
     hidden_states: Optional[torch.Tensor],
     state: Optional[torch.Tensor],
     precomputed_bias: Optional[torch.Tensor],
+    precomputed_logits: Optional[torch.Tensor],
     temperatures: torch.Tensor,
     noise: DraftNoise,
     step: int,
@@ -269,10 +270,10 @@ def _draft_step(
                 w2_weight=w2_weight,
             )
             return tokens, state
-    corrected = None
+    corrected = precomputed_logits
     project = getattr(markov_head, "step_corrected_logits", None)
     if (
-        precomputed_bias is None
+        corrected is None
         and force_topk
         and compact_out is not None
         and project is not None
@@ -398,18 +399,31 @@ def draft_markov_block(
     state = markov_head.init_state(draft_hidden)
     for step in range(gamma):
         bias = first_bias if step == 0 else None
+        corrected = None
+        step_base = base_logits[:, step]
         if step > 0 and cached_bias is not None:
             cache, weight = cached_bias
-            bias, _ = cache.project(
-                prev_tokens, markov_head.get_prev_embeddings, weight
-            )
+            if (
+                force_topk
+                and step_base.shape == (bs, weight.shape[0])
+                and step_base.stride(1) == 1
+                and step_base.dtype in (torch.bfloat16, torch.float32)
+            ):
+                corrected = cache.project_logits(
+                    prev_tokens, markov_head.get_prev_embeddings, weight, step_base
+                )
+            elif not force_topk:
+                bias, _ = cache.project(
+                    prev_tokens, markov_head.get_prev_embeddings, weight
+                )
         prev_tokens, state = _draft_step(
             markov_head,
             prev_tokens,
-            base_logits[:, step],
+            step_base,
             hidden_states=None if draft_hidden is None else draft_hidden[:, step],
             state=state,
             precomputed_bias=bias,
+            precomputed_logits=corrected,
             temperatures=step_temperatures,
             noise=noise,
             step=step,

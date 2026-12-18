@@ -147,6 +147,32 @@ class W2Kernel:
         )
 
 
+@triton.jit
+def _add_cached_bias(
+    base,
+    rows,
+    cache,
+    slots,
+    miss,
+    out,
+    BS: tl.constexpr,
+    N: tl.constexpr,
+    TILE: tl.constexpr,
+):
+    row = tl.program_id(0)
+    j = tl.program_id(1) * TILE + tl.arange(0, TILE)
+    slot = tl.load(slots + row)
+    score = tl.load(base + row * BS + j, j < N, other=0).to(tl.float32)
+    if slot != -2:
+        if tl.load(miss) == 0:
+            bias = tl.load(cache + slot * N + j, j < N, other=0)
+        else:
+            bias = tl.load(rows + row * N + j, j < N, other=0)
+            tl.store(cache + tl.maximum(slot, 0) * N + j, bias, (slot >= 0) & (j < N))
+        score += bias.to(tl.float32)
+    tl.store(out + row * N + j, score, j < N)
+
+
 class MarkovW2Cache:
     """A stage-2/3 cache owned by one Draft sampler on its replay stream."""
 
@@ -162,7 +188,7 @@ class MarkovW2Cache:
         self.mapping.fill_(-1)
         self.cursor.zero_()
 
-    def project(self, tokens, embed, weight):
+    def _prepare_rows(self, tokens, embed, weight):
         output = torch.empty((ROWS, VOCAB), dtype=torch.bfloat16, device=weight.device)
         safe_tokens = torch.empty((ROWS,), dtype=torch.int64, device=weight.device)
         slots = torch.empty((ROWS,), dtype=torch.int32, device=weight.device)
@@ -181,6 +207,10 @@ class MarkovW2Cache:
         )
         activation = embed(safe_tokens).to(weight.dtype).contiguous()
         self.kernel.project(activation, weight, output, missing)
+        return output, slots, missing
+
+    def project(self, tokens, embed, weight):
+        output, slots, missing = self._prepare_rows(tokens, embed, weight)
         _serve_or_promote[(ROWS, triton.cdiv(VOCAB, 2048))](
             output,
             self.rows,
@@ -191,3 +221,23 @@ class MarkovW2Cache:
             num_warps=4,
         )
         return output, missing
+
+    def project_logits(self, tokens, embed, weight, base_logits):
+        """Consume guarded W2 rows directly in the Compact sampler's FP32 add."""
+        rows, slots, missing = self._prepare_rows(tokens, embed, weight)
+        output = torch.empty_like(
+            base_logits, dtype=torch.float32, memory_format=torch.contiguous_format
+        )
+        _add_cached_bias[(ROWS, triton.cdiv(VOCAB, 1024))](
+            base_logits,
+            rows,
+            self.rows,
+            slots,
+            missing,
+            output,
+            base_logits.stride(0),
+            VOCAB,
+            1024,
+            num_warps=4,
+        )
+        return output
