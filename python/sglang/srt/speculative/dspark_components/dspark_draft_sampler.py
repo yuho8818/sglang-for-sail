@@ -81,10 +81,19 @@ class DsparkDraftSampler:
                 and self.markov_head._is_dsv41
             ):
                 self._anchor_w2_stream = torch.cuda.Stream(device=device)
-        self._w2_row_cache_enabled = (
-            not force_topk
-            and markov_walker is None
-            and envs.SGLANG_EXPERIMENT_PPU_DSV41_DRAFT_MARKOV_W2_CACHE.get()
+        self._compact_w2_cache = (
+            force_topk == 1024
+            and compact_draft_probs
+            and not preselect_topk
+            and not sharded_accept
+            and envs.SGLANG_EXPERIMENT_PPU_DSV41_DRAFT_MARKOV_W2_COMPACT_CACHE.get()
+        )
+        self._w2_row_cache_enabled = markov_walker is None and (
+            self._compact_w2_cache
+            or (
+                not force_topk
+                and envs.SGLANG_EXPERIMENT_PPU_DSV41_DRAFT_MARKOV_W2_CACHE.get()
+            )
         )
         self._w2_row_cache = None
         self._w2_cache_weight = None
@@ -301,7 +310,11 @@ class DsparkDraftSampler:
             or type(head) is not DSparkV4MarkovHead
             or not head._is_dsv41
             or not head._opt_markov_w2_bf16
-            or getattr(head, "_ppu_bf16_markov_w2", False)
+            or (
+                getattr(head, "_ppu_bf16_markov_w2", False)
+                and not self._compact_w2_cache
+            )
+            or (self._compact_w2_cache and head.vocab_shard is not None)
             or head._tp_shard is None
             or torch.compiler.is_compiling()
             or get_parallel().attn_tp_size != 1

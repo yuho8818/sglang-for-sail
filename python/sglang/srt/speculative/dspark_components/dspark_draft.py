@@ -271,7 +271,12 @@ def _draft_step(
             return tokens, state
     corrected = None
     project = getattr(markov_head, "step_corrected_logits", None)
-    if force_topk and compact_out is not None and project is not None:
+    if (
+        precomputed_bias is None
+        and force_topk
+        and compact_out is not None
+        and project is not None
+    ):
         corrected = project(prev_tokens, base_logits)
     bias = precomputed_bias
     if corrected is None and bias is None:
@@ -351,7 +356,10 @@ def draft_markov_block(
     instead of retaining dense step logits. A greedy draft keeps neither.
     """
     bs, gamma = base_logits.shape[:2]
-    assert not force_topk or (first_bias is None and cached_bias is None)
+    assert first_bias is None or not force_topk
+    assert not (force_topk and cached_bias is not None) or (
+        force_topk == 1024 and compact_out is not None
+    )
     if compact_out is not None:
         assert force_topk and not (preselect_topk or greedy_draft or sharded_accept)
         assert logits_out is None

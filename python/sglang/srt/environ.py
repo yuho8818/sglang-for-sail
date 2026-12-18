@@ -672,6 +672,7 @@ class Envs:
     SGLANG_DSPARK_ENABLE_MULTI_STREAM = EnvBool(True)
     SGLANG_EXPERIMENT_PPU_DSV41_DRAFT_ANCHOR_W2_OVERLAP = EnvBool(True)
     SGLANG_EXPERIMENT_PPU_DSV41_DRAFT_MARKOV_W2_CACHE = EnvBool(False)
+    SGLANG_EXPERIMENT_PPU_DSV41_DRAFT_MARKOV_W2_COMPACT_CACHE = EnvBool(False)
     SGLANG_EXPERIMENT_PPU_DSV41_VERIFY_GREEDY_TOP1 = EnvBool(False)
     # Broadcast the compact ragged-verify token budget from TP rank0 so every
     # rank (incl. attention-CP ranks) picks the same cuda-graph tier.
