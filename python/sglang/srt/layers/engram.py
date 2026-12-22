@@ -872,6 +872,7 @@ class _PeerShards:
         self.w_bias: Optional[torch.Tensor] = None
         self.s_bias: Optional[torch.Tensor] = None
         self.starts: Optional[torch.Tensor] = None
+        self._prefetched = None
 
     def views(self) -> tuple[torch.Tensor, torch.Tensor]:
         from sglang.srt.utils.cuda_vmm_utils import tensor_from_pointer
@@ -962,7 +963,54 @@ class _PeerShards:
         self.starts = torch.tensor(starts, dtype=torch.int64, device=device)
         torch.cuda.synchronize()
 
+    @staticmethod
+    def _prefetch_key(indices: torch.Tensor):
+        return (
+            indices.data_ptr(),
+            tuple(indices.shape),
+            tuple(indices.stride()),
+            indices.dtype,
+        )
+
+    def prefetch(self, indices: torch.Tensor, stream: torch.cuda.Stream) -> None:
+        self._prefetched = None
+        if indices.shape[0] == 0:
+            return
+        flat = indices.reshape(-1, indices.shape[-1])
+        if flat.stride(-1) != 1:
+            flat = flat.contiguous()
+        out = torch.empty(
+            *flat.shape, self.dim, dtype=torch.bfloat16, device=indices.device
+        )
+        stream.wait_stream(torch.cuda.current_stream(indices.device))
+        with torch.cuda.stream(stream):
+            engram_gather_peer(
+                flat,
+                out,
+                self.w_bias,
+                self.s_bias,
+                self.starts,
+                self.dim,
+                FP8_BLOCK_SIZE,
+                mxfp4=self.mxfp4,
+            )
+            done = torch.cuda.Event()
+            done.record(stream)
+        indices.record_stream(stream)
+        flat.record_stream(stream)
+        out.record_stream(stream)
+        # Keep the source storage alive until the single-use cache is consumed.
+        self._prefetched = (self._prefetch_key(indices), indices, out, done)
+
     def lookup(self, indices: torch.Tensor) -> torch.Tensor:
+        pre, self._prefetched = self._prefetched, None
+        if pre is not None and not torch.cuda.is_current_stream_capturing():
+            key, _source_indices, out, done = pre
+            if key == self._prefetch_key(indices):
+                consumer = torch.cuda.current_stream(indices.device)
+                consumer.wait_event(done)
+                out.record_stream(consumer)
+                return out.view(*indices.shape, self.dim)
         flat = indices.reshape(-1, indices.shape[-1])
         if flat.stride(-1) != 1:
             flat = flat.contiguous()
@@ -980,6 +1028,40 @@ class _PeerShards:
             mxfp4=self.mxfp4,
         )
         return out.view(*indices.shape, self.dim)
+
+
+_peer_prefetch_streams: dict[torch.device, torch.cuda.Stream] = {}
+
+
+def prefetch_engram_peer_rows(
+    engrams: list[Optional["Engram"]],
+    hash_ids: Optional[torch.Tensor],
+) -> None:
+    if (
+        not torch.cuda.is_available()
+        or hash_ids is None
+        or not hash_ids.is_cuda
+        or hash_ids.ndim != 3
+        or hash_ids.shape[0] == 0
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return
+    layers = []
+    for layer in engrams:
+        if layer is None:
+            continue
+        peer = getattr(layer.embed, "peer", None)
+        if type(peer) is _PeerShards and peer.ready:
+            layers.append((peer, layer.layer_hash_index))
+    if not layers:
+        return
+    device = hash_ids.device
+    stream = _peer_prefetch_streams.get(device)
+    if stream is None:
+        stream = torch.cuda.Stream(device=device)
+        _peer_prefetch_streams[device] = stream
+    for peer, col in layers:
+        peer.prefetch(hash_ids[:, col], stream)
 
 
 _group_slot: Optional[int] = None
