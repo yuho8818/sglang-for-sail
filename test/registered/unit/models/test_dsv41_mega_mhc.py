@@ -1509,6 +1509,8 @@ class TestMegaMHCState(MegaMHCFixture, CustomTestCase):
                 ns.update(
                     mhc=SimpleNamespace(**self.ns),
                     _is_cuda=False,
+                    _is_sail=False,
+                    get_parallel=lambda: SimpleNamespace(attn_dp_size=1),
                     nullcontext=nullcontext,
                     is_cp_active=lambda batch: False,
                     is_in_breakable_cuda_graph=lambda: False,
@@ -1567,6 +1569,7 @@ class TestMegaMHCState(MegaMHCFixture, CustomTestCase):
                     ),
                     decoder_replay_tail=None,
                     tail_writes_source_kv=False,
+                    engram_wkv_stream=None,
                     _check_late_layer_tail_readers=lambda batch, tail: None,
                 )
 
@@ -1586,16 +1589,28 @@ class TestMegaMHCState(MegaMHCFixture, CustomTestCase):
                     ),
                     input_ids=None,
                 )
-                result = loop(
-                    model,
-                    None,
-                    Tensor((65, 4, 5120)),
-                    batch,
-                    Tensor((65,)),
-                    Tensor((65,)),
-                    False,
-                    [],
-                )
+                prefetch = Mock()
+                peer = ModuleType("sglang.srt.layers.engram")
+                peer.prefetch_engram_peer_rows = prefetch
+                with patch.dict(sys.modules, {peer.__name__: peer}):
+                    result = loop(
+                        model,
+                        None,
+                        Tensor((65, 4, 5120)),
+                        batch,
+                        Tensor((65,)),
+                        Tensor((65,)),
+                        False,
+                        [],
+                    )
+                if engram_index is not None:
+                    prefetch.assert_called_once()
+                    self.assertIs(
+                        prefetch.call_args.args[0][engram_index],
+                        layers[engram_index].engram,
+                    )
+                else:
+                    prefetch.assert_not_called()
                 self.assertIsNone(seen[0][1])
                 if tail_start is not None:
                     self.assertEqual(result[0].shape[0], 3)
