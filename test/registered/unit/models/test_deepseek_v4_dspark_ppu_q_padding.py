@@ -158,7 +158,7 @@ def _make_fake_dspark_attn():
         n_local_groups * o_lora_rank, n_local_heads * head_dim // n_local_groups
     )
 
-    def _compute_q(x, positions, q_out=None):
+    def _compute_q(x, positions, q_out=None, **_):
         if q_out is not None:
             return q_out
         return torch.zeros(x.shape[0], n_local_heads, head_dim)
@@ -171,6 +171,9 @@ def _make_fake_dspark_attn():
         o_lora_rank=o_lora_rank,
         alt_streams=None,
         _multi_stream_bs_limit=64,
+        _joint_qkva=lambda *_: None,
+        draft_mega_wv=None,
+        draft_mega_q_b=None,
         _use_fast_kernel=False,
         freqs_cis=torch.complex(
             torch.ones(64, rope_head_dim // 2), torch.zeros(64, rope_head_dim // 2)
