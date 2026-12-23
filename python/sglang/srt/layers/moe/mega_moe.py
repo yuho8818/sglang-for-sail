@@ -546,9 +546,9 @@ def allocate_mega_moe_buffers(model: torch.nn.Module) -> None:
 
 MEGA_MOE_INPUT_TAG = "_mega_moe_input_in_buffer"
 PPU_MHC_ROUTED_MXFP4_TAG = "_ppu_mhc_routed_mxfp4"
-# Above 2048 rows per rank, multi-rank pre-dispatch is interconnect-bound while
-# Mega-mHC is local-HBM-bound, so skip the extra y_fp4 write on large prefills.
-MAX_PPU_MHC_ROUTED_MXFP4_ROWS = 2048
+# Prefill reuses the MHC FP4 output as pre-dispatch input: one quantize pass
+# instead of a second full-token quantization in pre-dispatch.
+MAX_PPU_MHC_ROUTED_MXFP4_ROWS = 32768
 
 
 class MegaMoeInput(NamedTuple):
@@ -603,7 +603,7 @@ def ppu_mega_moe_mxfp4_target(moe: DeepseekV2MoE, rows: int, device: torch.devic
     if y_fp4.dtype != torch.uint8 or not y_fp4.is_contiguous():
         return None
     y_fp4_sf = torch.empty(
-        (rows, moe.config.hidden_size // 32), dtype=torch.uint8, device=device
+        (rows, moe.config.hidden_size // 64), dtype=torch.uint16, device=device
     )
     return buf, y_fp4, y_fp4_sf
 
@@ -966,10 +966,12 @@ def run_mega_routed_experts(
                         )
                     )
                     and mxfp4_tag[1] == num_tokens
-                    and mxfp4_tag[2].dtype == torch.uint8
+                    and mxfp4_tag[2].dtype in (torch.uint8, torch.uint16)
                 )
                 else None
             )
+            if prequant_x_sf is not None and prequant_x_sf.dtype == torch.uint16:
+                prequant_x_sf = prequant_x_sf.view(torch.uint8)
             pre_kwargs = (
                 {"prequant_x_sf": prequant_x_sf} if prequant_x_sf is not None else {}
             )

@@ -104,26 +104,34 @@ def _engram_gate_kernel(
     B: tl.constexpr,
     HAS_IDS: tl.constexpr,
 ):
-    row = tl.program_id(0)
-    token = row // HC
-    hc = row % HC
+    token = tl.program_id(0)
     col = tl.arange(0, B)
     mask = col < D
-    x = tl.load(X + row * D + col, mask, 0).to(tl.float32)
-    key = tl.load(KV + token * (HC + 1) * D + hc * D + col, mask, 0).to(tl.float32)
-    q_weight = tl.load(QW + hc * D + col, mask, 0).to(tl.float32)
-    k_weight = tl.load(KW + hc * D + col, mask, 0).to(tl.float32)
-    weight = q_weight * k_weight
-    rstd = tl.rsqrt(tl.sum(x * x, 0) / D + EPS) * tl.rsqrt(
-        tl.sum(key * key, 0) / D + EPS
-    )
-    dot = tl.sum((x * weight) * key, 0) * rstd * (D**-0.5)
-    gate = tl.sigmoid(libdevice.copysign(tl.sqrt(tl.maximum(tl.abs(dot), CLAMP)), dot))
-    value = tl.load(KV + token * (HC + 1) * D + HC * D + col, mask, 0).to(tl.float32)
-    out = x + gate * value
+    value = tl.load(
+        KV + token * (HC + 1) * D + HC * D + col, mask, 0
+    ).to(tl.float32)
     if HAS_IDS:
-        out = tl.where(tl.load(IDS + token) == IMAGE_ID, x, out)
-    tl.store(O + row * D + col, out, mask)
+        keep = tl.load(IDS + token) == IMAGE_ID
+    for hc in tl.static_range(HC):
+        row = token * HC + hc
+        x = tl.load(X + row * D + col, mask, 0).to(tl.float32)
+        key = tl.load(
+            KV + token * (HC + 1) * D + hc * D + col, mask, 0
+        ).to(tl.float32)
+        q_weight = tl.load(QW + hc * D + col, mask, 0).to(tl.float32)
+        k_weight = tl.load(KW + hc * D + col, mask, 0).to(tl.float32)
+        weight = q_weight * k_weight
+        rstd = tl.rsqrt(tl.sum(x * x, 0) / D + EPS) * tl.rsqrt(
+            tl.sum(key * key, 0) / D + EPS
+        )
+        dot = tl.sum((x * weight) * key, 0) * rstd * (D**-0.5)
+        gate = tl.sigmoid(
+            libdevice.copysign(tl.sqrt(tl.maximum(tl.abs(dot), CLAMP)), dot)
+        )
+        out = x + gate * value
+        if HAS_IDS:
+            out = tl.where(keep, x, out)
+        tl.store(O + row * D + col, out, mask)
 
 
 def fused_engram_gate(
@@ -153,7 +161,7 @@ def fused_engram_gate(
     )
     out = torch.empty_like(x)
     if t:
-        _engram_gate_kernel[(t * hc,)](
+        _engram_gate_kernel[(t,)](
             x,
             kv,
             q_weight,
