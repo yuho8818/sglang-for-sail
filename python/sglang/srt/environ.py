@@ -2289,6 +2289,9 @@ class Envs:
     SGLANG_OPT_DSV41_MEGA_MHC_PREFILL = EnvBool(_default_sail)
     # Also fuse the MegaMHC boundary in decode and target-verify batches (SAIL default).
     SGLANG_OPT_DSV41_MEGA_MHC_DECODE = EnvBool(_default_sail)
+    # Draft-only DeepGEMM Wv/O and the matching native FP8 attention handoff.
+    SGLANG_OPT_PPU_DSV41_DRAFT_DEEPGEMM_WV_O = EnvBool(False)
+    SGLANG_OPT_PPU_DSV41_DRAFT_MEGA_WV_O = EnvBool(False)
     # Opt in only on SAIL SM89 with a compatible DeepGEMM shared-add kernel.
     SGLANG_OPT_DSV41_MEGA_MHC_SHARED_ADD = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_EXPERIMENT_PPU_MHC_SHARED_ADD"

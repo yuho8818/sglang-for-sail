@@ -7067,6 +7067,8 @@ def _clone_if_runai_streamed_tensor(tensor: torch.Tensor) -> torch.Tensor:
 
 def _dequant_fp8_wo_a_streaming(
     weights: Iterable[Tuple[str, torch.Tensor]],
+    *,
+    on_pair: Optional[Callable[[str, torch.Tensor, torch.Tensor], None]] = None,
 ) -> Iterable[Tuple[str, torch.Tensor]]:
     pending: dict[str, dict[str, torch.Tensor]] = {}
     emitted = False
@@ -7079,6 +7081,8 @@ def _dequant_fp8_wo_a_streaming(
             if scale is not None:
                 pending.pop(prefix, None)
                 emitted = True
+                if on_pair is not None:
+                    on_pair(name, tensor, scale)
                 yield name, _dequant(tensor, scale)
             else:
                 bucket["weight"] = _clone_if_runai_streamed_tensor(tensor)
@@ -7099,6 +7103,8 @@ def _dequant_fp8_wo_a_streaming(
             if weight is not None:
                 pending.pop(prefix, None)
                 emitted = True
+                if on_pair is not None:
+                    on_pair(prefix + ".weight", weight, tensor)
                 yield prefix + ".weight", _dequant(weight, tensor)
             else:
                 bucket["scale"] = _clone_if_runai_streamed_tensor(tensor)
