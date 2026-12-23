@@ -122,6 +122,24 @@ class DsparkDraftSampler:
     ):
         self.model = model
         self.markov_head = model.markov_head
+        self._anchor_w2_stream = None
+        if (
+            not force_topk
+            and markov_walker is None
+            and max_bs >= 64
+            and is_sail()
+            and torch.device(device).type == "cuda"
+            and envs.SGLANG_OPT_USE_MULTI_STREAM_OVERLAP.get()
+            and envs.SGLANG_DSPARK_ENABLE_MULTI_STREAM.get()
+            and envs.SGLANG_EXPERIMENT_PPU_DSV41_DRAFT_ANCHOR_W2_OVERLAP.get()
+        ):
+            from sglang.srt.models.deepseek_v4_dspark import DSparkV4MarkovHead
+
+            if (
+                type(self.markov_head) is DSparkV4MarkovHead
+                and self.markov_head._is_dsv41
+            ):
+                self._anchor_w2_stream = torch.cuda.Stream(device=device)
         self._compact_w2_cache = (
             force_topk == 1024
             and compact_draft_probs
@@ -413,7 +431,28 @@ class DsparkDraftSampler:
         return (self._w2_row_cache, weight) if get_is_capture_mode() else None
 
     def _markov_block(self, model_hidden, sample_hidden, anchor, bs: int):
-        base_logits, confidence_features = self.model.compute_base_logits(model_hidden)
+        first_bias = None
+        stream = self._anchor_w2_stream
+        if bs == 64 and stream is not None:
+            current = torch.cuda.current_stream(anchor.device)
+            stream.wait_stream(current)
+            anchor.record_stream(stream)
+            try:
+                with torch.cuda.stream(stream):
+                    first_bias, _ = self.markov_head.step_bias(
+                        anchor.long(), hidden_states=None, state=None
+                    )
+                base_logits, confidence_features = self.model.compute_base_logits(
+                    model_hidden
+                )
+            finally:
+                current.wait_stream(stream)
+                if first_bias is not None:
+                    first_bias.record_stream(current)
+        else:
+            base_logits, confidence_features = self.model.compute_base_logits(
+                model_hidden
+            )
         base_logits = base_logits.view(bs, self.gamma, -1)
         # bs is the padded graph bucket, a Python int: fixed per captured graph.
         if self._markov_walker is not None and self._markov_walker.supports(bs):
@@ -457,6 +496,7 @@ class DsparkDraftSampler:
             if self.compact_probs is None
             else self.compact_probs.take(slice(bs)),
             cached_bias=cached_bias,
+            first_bias=first_bias,
         )
         self.out[: draft_tokens.numel()].copy_(draft_tokens.reshape(-1))
         return draft_tokens, confidence_features

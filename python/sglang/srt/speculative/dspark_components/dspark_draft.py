@@ -349,6 +349,7 @@ def draft_markov_block(
     top_ps: Optional[torch.Tensor] = None,
     compact_out: Optional[CompactDraftProbs] = None,
     cached_bias: Optional[tuple[MarkovW2Cache, torch.Tensor]] = None,
+    first_bias: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Return the drafted tokens and, for legacy sampling, the step logits.
 
@@ -356,6 +357,7 @@ def draft_markov_block(
     instead of retaining dense step logits. A greedy draft keeps neither.
     """
     bs, gamma = base_logits.shape[:2]
+    assert first_bias is None or not force_topk
     if cached_bias is not None:
         assert not preselect_topk and not sharded_accept
         assert not force_topk or (force_topk == 1024 and compact_out is not None)
@@ -396,7 +398,7 @@ def draft_markov_block(
         return torch.stack(draft_tokens, dim=1), logits_out
     state = markov_head.init_state(draft_hidden)
     for step in range(gamma):
-        bias = None
+        bias = first_bias if step == 0 else None
         if step > 0 and cached_bias is not None:
             cache, weight = cached_bias
             bias, _ = cache.project(prev_tokens, markov_head.get_prev_embeddings, weight)
