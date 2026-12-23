@@ -198,7 +198,9 @@ class DeepseekV4MegaAttnBackend(DeepseekV4AttnBackend):
         gather_tokens = int(forward_batch.seq_lens_cpu.sum()) // compress_ratio
         return gather_tokens >= max(32768, 192 * num_qo_tokens)
 
-    def native_q_projection_positions(self, batch, layer_id, ratio, rows):
+    def native_q_projection_positions(
+        self, batch, layer_id, ratio, rows, *, fused_qkv=False
+    ):
         if (
             batch is None
             or rows == 0
@@ -208,7 +210,18 @@ class DeepseekV4MegaAttnBackend(DeepseekV4AttnBackend):
         ):
             return None
         prefill = batch.forward_mode.is_extend_without_speculative()
-        if not prefill and not (
+        if fused_qkv:
+            # The packet producer also writes KV, so its positions must be the
+            # fixed Verify layout rather than a ragged or late-tail view.
+            if (
+                not batch.forward_mode.is_target_verify()
+                or rows != 256
+                or batch.ragged_verify_layout is not None
+                or getattr(self.forward_metadata, "late_layer_tail", None) is not None
+                or not self.native_fp8
+            ):
+                return None
+        elif not prefill and not (
             batch.forward_mode.is_target_verify() and rows == 1024 and self.native_fp8
         ):
             return None
