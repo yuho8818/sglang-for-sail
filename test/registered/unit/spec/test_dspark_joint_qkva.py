@@ -93,5 +93,27 @@ def test_joint_qkva_feeds_mega_wv_o_without_requantizing(monkeypatch):
     mega_wv_o.assert_called_once_with(attn, backend, pool, q, pos, attn.attn_sink)
 
 
+def test_standalone_fp8_tile_requires_compatible_projection(monkeypatch):
+    from sglang.srt.layers.quantization import fp8_utils
+
+    monkeypatch.setattr(fp8_utils, "is_per_token_fp8_linear", lambda _: True)
+    gemm = Mock()
+    activations = torch.empty((192, 1280), dtype=torch.bfloat16, device="meta")
+    weights = SimpleNamespace(
+        weight=torch.empty((1280, 32768), device="meta"), weight_scale=object()
+    )
+    tile = (192, 256, 128, 48, 64, 3)
+    project = ds.DSparkAttention._run_draft_fp8_projection
+    with (
+        patch.dict(sys.modules, {"deep_gemm": gemm}),
+        patch("sglang.kernels.ops.quantization.fp8_kernel.sglang_per_token_quant_fp8"),
+    ):
+        assert project(None, weights, activations[:191], (32768, 1280), tile) is None
+        gemm.fp8_gemm_nt.assert_not_called()
+        out = project(None, weights, activations, (32768, 1280), tile)
+        assert out.shape == (192, 32768)
+        assert gemm.fp8_gemm_nt.call_args.kwargs["configs"] == (36, *tile, (0, 0, 0))
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
