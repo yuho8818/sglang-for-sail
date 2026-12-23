@@ -1787,6 +1787,13 @@ class MQALayer(MqaAttentionBase):
             self._prepare_v41f_projections()
         if prepare_packet_q_b:
             self._prepare_native_q_projection()
+            if (
+                envs.SGLANG_EXPERIMENT_PPU_DSV41_FUSED_QKV_Q8.get()
+                and envs.SGLANG_OPT_DSV41_MEGA_FP8.get()
+            ):
+                from sglang.srt.layers.ppu_dsv41_qkv import prepare_verify_q8
+
+                prepare_verify_q8(self)
 
     @staticmethod
     def _v41f_channel_weight(linear, rows, cols):
@@ -3585,6 +3592,49 @@ class MQALayer(MqaAttentionBase):
                     forward_batch=forward_batch,
                     projected_index_q=index_q,
                 )
+
+        if (
+            q is None
+            and _is_sail
+            and self.is_dsv41
+            and self.use_mega_attention
+            and forward_batch.forward_mode.is_target_verify()
+            and x.shape[0] in (128, 256)
+            and envs.SGLANG_EXPERIMENT_PPU_DSV41_FUSED_QKV_Q8.get()
+            and not envs.SGLANG_DSV4_USE_BF16_KV_QUANT_SOURCE.get()
+            and not unified
+            and not is_cp_active(forward_batch)
+            and not is_in_breakable_cuda_graph()
+            and not in_replay_tail_graph()
+        ):
+            from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+            from sglang.srt.layers.ppu_dsv41_qkv import try_project_verify_q8
+
+            if not (
+                is_batch_invariant_mode_enabled()
+                or get_exec().deterministic.enable_deterministic_inference
+                or get_lora().enable_lora
+            ):
+                fused = try_project_verify_q8(
+                    self,
+                    x,
+                    x_quant,
+                    forward_batch,
+                    attn_backend,
+                    get_token_to_kv_pool(),
+                )
+                if fused is not None:
+                    q, index_q = fused
+                    if self.compressor is not None or index_q is not None:
+                        attn_backend.forward_low_ratio_sources(
+                            layer=self,
+                            x=x,
+                            q_lora=None,
+                            positions=positions,
+                            forward_batch=forward_batch,
+                            run_indexer=index_q is not None,
+                            projected_index_q=index_q,
+                        )
 
         if q is None and has_mhc_token_fp8:
             accepts = getattr(self, "accepts_ppu_mhc_token_fp8_input", None)

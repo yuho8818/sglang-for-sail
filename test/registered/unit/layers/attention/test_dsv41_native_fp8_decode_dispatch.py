@@ -141,3 +141,46 @@ def test_sail_prefill_passes_rotated_query_as_a_view():
             flash_mla.flash_mla_mega_prefill(*args, fp8_compute=True)
         flash_mla.flash_mla_mega_prefill(q.bfloat16(), *args[1:], fp8_compute=True)
         assert mega.prefill.call_args.kwargs["q"].shape == (17, 64, 512)
+
+
+def test_fused_packet_qkv_matches_fixed_verify_rows():
+    from sglang.kernels.ops import attention
+    from sglang.srt.layers.attention import deepseek_v4_mega_backend as mega
+    from sglang.srt.model_executor.forward_mode import ForwardMode
+
+    backend = object.__new__(mega.DeepseekV4MegaAttnBackend)
+    backend.trtllm_attn = backend.is_dspark_draft = False
+    cache = torch.empty((2, 512 * 64), device="meta")
+    backend.token_to_kv_pool = SimpleNamespace(
+        uniform_fp8=True,
+        get_swa_key_buffer_radix=lambda _: cache,
+        get_swa_key_bytes_per_token=lambda: 512,
+        get_swa_key_page_size=lambda: 64,
+    )
+    core = object.__new__(mega.DSV4AttnMetadata)
+    core.swa_page_indices = torch.empty((1024, 128), device="meta")
+    backend.forward_metadata = SimpleNamespace(core_attn_metadata=core)
+    batch = SimpleNamespace(
+        forward_mode=ForwardMode.TARGET_VERIFY, ragged_verify_layout=None
+    )
+    pos = backend.native_q_projection_positions
+    with (
+        mega.envs.SGLANG_OPT_DSV41_MEGA_FP8.override(True),
+        mock.patch.object(attention, "flash_mla_interface", create=True) as api,
+    ):
+        api.supports_native_fp8_rotated_query.return_value = True
+        for rows in (32, 64, 128, 256, 512, 1024):
+            core.positions_casual = torch.arange(rows, dtype=torch.int32)
+            assert pos(batch, 0, 0, rows, fused_qkv=True) is (
+                core.positions if rows in (128, 256, 512) else None
+            )
+            assert pos(batch, 0, 0, rows) is (core.positions if rows == 1024 else None)
+        core.positions_casual = torch.arange(128, dtype=torch.int32)
+        batch.ragged_verify_layout = object()
+        assert pos(batch, 0, 0, 128, fused_qkv=True) is None
+        batch.ragged_verify_layout = None
+        batch.forward_mode = ForwardMode.DECODE
+        assert pos(batch, 0, 0, 128, fused_qkv=True) is None
+        batch.forward_mode = ForwardMode.TARGET_VERIFY
+        api.supports_native_fp8_rotated_query.return_value = False
+        assert pos(batch, 0, 0, 128, fused_qkv=True) is None
