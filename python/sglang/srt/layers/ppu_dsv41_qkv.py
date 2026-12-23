@@ -1,0 +1,187 @@
+"""Fixed-width Target Verify with direct FP8 Q and a 512-byte SWA store."""
+
+import logging
+
+import torch
+
+from sglang.kernels.ops.quantization.fp8_kernel import sglang_per_token_quant_fp8
+from sglang.srt.layers.quantization.w8a8_fp8 import W8A8Fp8LinearMethod
+from sglang.srt.models import deepseek_v4_mhc as mhc
+
+logger = logging.getLogger(__name__)
+
+_VERIFY_ROWS = 256
+_MAIN_Q = 32768
+_INDEX_Q = 4096
+_LORA = 1280
+
+
+def _channel_weight(attn, linear, rows, cols):
+    if not isinstance(linear.quant_method, W8A8Fp8LinearMethod):
+        return None
+    return attn._v41f_channel_weight(linear, rows, cols)
+
+
+def prepare_verify_q8(attn):
+    """Run after the existing Q-B packet preparation, before graph capture."""
+    if not (
+        attn.is_dsv41
+        and attn.fuse_wqa_wkv
+        and attn.mega_wq_b_permuted
+        and not attn.q_head_norm
+        and attn.attn_tp_size == 1
+        and attn.n_local_heads == 64
+        and attn.compress_ratio in (0, 1, 2)
+        and getattr(attn.wq_b, "mega_q_b_project", None) is not None
+    ):
+        return
+
+    import deep_gemm
+
+    api = getattr(
+        getattr(deep_gemm, "experimental", None),
+        "v41f_qkv_lora_uniform_fp8_packet_q_b",
+        None,
+    )
+    if not callable(api):
+        return
+    qkv = _channel_weight(attn, attn.wqkv_a, 1792, 5120)
+    main = _channel_weight(attn, attn.wq_b, _MAIN_Q, _LORA)
+    if qkv is None or main is None:
+        return
+    qb = main
+    indexer = attn.indexer
+    if indexer is not None:
+        if (
+            attn.compress_ratio not in (1, 2)
+            or getattr(indexer, "use_int8", True)
+            or (indexer.n_local_heads, indexer.n_heads, indexer.index_head_dim)
+            != (32, 32, 128)
+        ):
+            return
+        tail = _channel_weight(attn, indexer.wq_b, _INDEX_Q, _LORA)
+        if tail is None:
+            return
+        previous = getattr(attn, "_verify_q8_weights", None)
+        if previous is not None:
+            qb = previous[2]
+            for dst, head, index in zip(qb, main, tail):
+                dst[:_MAIN_Q].copy_(head)
+                dst[_MAIN_Q:].copy_(index)
+        else:
+            # Packet order only applies to main Q; the Indexer tail is in
+            # natural order. Never rebind the shared #753/#862 weights.
+            qb = (
+                torch.cat((main[0].view(torch.uint8), tail[0].view(torch.uint8))).view(
+                    torch.float8_e4m3fn
+                ),
+                torch.cat((main[1], tail[1])),
+            )
+    attn._verify_q8_weights = (api, qkv, qb)
+
+
+def try_project_verify_q8(attn, x, x_quant, batch, backend, pool):
+    weights = getattr(attn, "_verify_q8_weights", None)
+    get_positions = getattr(backend, "native_q_projection_positions", None)
+    if (
+        weights is None
+        or get_positions is None
+        or not batch.forward_mode.is_target_verify()
+        or not pool.uniform_fp8
+        or pool.request_window is not None
+        or getattr(backend, "pre_kv_store_hook", None) is not None
+        or x.dtype != torch.bfloat16
+        or x.shape != (_VERIFY_ROWS, 5120)
+        or not x.is_contiguous()
+    ):
+        return None
+
+    positions = get_positions(
+        batch, attn.layer_id, attn.compress_ratio, _VERIFY_ROWS, fused_qkv=True
+    )
+    if positions is None or positions.device != x.device:
+        return None
+
+    api, qkv, qb = weights
+    q_norm, kv_norm = attn.q_norm.weight, attn.kv_norm.weight
+    cos_sin = attn.mega_cos_sin_cache
+    if (
+        cos_sin is None
+        or cos_sin.ndim != 2
+        or cos_sin.shape[1] != 64
+        or cos_sin.dtype != torch.float32
+        or q_norm.shape != (_LORA,)
+        or kv_norm.shape != (512,)
+        or q_norm.dtype != torch.bfloat16
+        or kv_norm.dtype != torch.bfloat16
+        or any(
+            t.device != x.device or not t.is_contiguous() or t.data_ptr() % 16
+            for t in (*qkv, *qb, q_norm, kv_norm, cos_sin)
+        )
+    ):
+        return None
+
+    cache = pool.get_swa_raw_buffer(attn.layer_id)
+    page_size = pool.get_swa_key_page_size()
+    if (
+        cache.ndim != 2
+        or cache.dtype != torch.float8_e4m3fn
+        or cache.shape[1] != page_size * 512
+        or not cache.is_contiguous()
+        or cache.device != x.device
+    ):
+        return None
+    if x_quant is not None:
+        if not (
+            isinstance(x_quant, getattr(mhc, "HcTokenFP8Input", ()))
+            and x_quant.output_dtype == torch.bfloat16
+            and x_quant.values.shape == x.shape
+            and x_quant.values.dtype == torch.float8_e4m3fn
+            and x_quant.scale.shape == (_VERIFY_ROWS, 1)
+            and x_quant.scale.dtype == torch.float32
+            and all(
+                t.device == x.device and t.is_contiguous() and t.data_ptr() % 16 == 0
+                for t in (x_quant.values, x_quant.scale)
+            )
+        ):
+            return None
+        inputs = x_quant.values, x_quant.scale
+    else:
+        inputs = None
+
+    slots = backend.get_swa_out_cache_loc(batch)
+    if (
+        slots.shape != (_VERIFY_ROWS,)
+        or slots.dtype not in (torch.int32, torch.int64)
+        or not slots.is_contiguous()
+        or slots.device != x.device
+    ):
+        return None
+    pool.wait_layer_transfer(attn.layer_id)
+    if inputs is None:
+        inputs = sglang_per_token_quant_fp8(x)
+    q = x.new_empty((_VERIFY_ROWS, _MAIN_Q), dtype=torch.float8_e4m3fn)
+    index_q = (
+        x.new_empty((_VERIFY_ROWS, _INDEX_Q)) if attn.indexer is not None else None
+    )
+    api(
+        inputs,
+        qkv,
+        qb,
+        q_norm,  # The uniform-FP8 ABI consumes the original norm weight.
+        kv_norm,
+        positions,
+        cos_sin,
+        slots.to(torch.int32),
+        q,
+        cache.view(-1, page_size, 1, 512),
+        attn.eps,
+        skip_slot_zero=True,
+        **({"index_q": index_q} if index_q is not None else {}),
+    )
+    if not getattr(backend, "_fused_qkv_q8_logged", False):
+        logger.info(
+            "DSV41_FUSED_QKV_Q8_HIT rows=%d layer=%d", _VERIFY_ROWS, attn.layer_id
+        )
+        backend._fused_qkv_q8_logged = True
+    return q.view(_VERIFY_ROWS, 64, 512), index_q
