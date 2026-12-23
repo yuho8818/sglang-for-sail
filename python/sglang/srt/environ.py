@@ -632,6 +632,7 @@ class Envs:
     # Argmax every draft row, sampling requests included, accepted as a one-hot
     # draft: no step logits kept, lower acceptance at high temperatures.
     SGLANG_DSPARK_USE_GREEDY_DRAFT = EnvBool(False)
+    SGLANG_EXPERIMENT_PPU_DSV41_VERIFY_GREEDY_TOP1 = EnvBool(False)
     # Limit the unsharded Markov draft vocabulary before request-level
     # sampling. Zero preserves the regular full-vocab proposal distribution.
     SGLANG_DSPARK_DRAFT_FORCE_TOPK = EnvInt(0)
