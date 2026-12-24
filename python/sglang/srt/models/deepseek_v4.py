@@ -1262,6 +1262,11 @@ class MqaAttentionBase(nn.Module):
             parallel_group="attn_tp",
             **({} if quantize_wo_a else {"params_dtype": torch.bfloat16}),
         )
+        if _is_sail and self.n_local_groups > 1:
+            from sglang.srt.layers.quantization.mxfp4 import Mxfp4LinearMethod
+
+            if isinstance(self.wo_a.quant_method, Mxfp4LinearMethod):
+                self.wo_a.mxfp4_wo_a_group_rows = self.o_lora_rank
         if quantize_wo_a and (
             not _is_sail
             or (
@@ -3902,9 +3907,13 @@ class MQALayer(MqaAttentionBase):
             if self.wo_a_fp8 and _is_sail:
                 import deep_gemm
 
+                from sglang.srt.layers.quantization.mxfp4 import Mxfp4LinearMethod
+
                 T, G, D = o.shape
                 R = self.o_lora_rank
-                if isinstance(self.wo_a.quant_method, Fp8LinearMethod) and (
+                if isinstance(self.wo_a.quant_method, Mxfp4LinearMethod):
+                    output = self.wo_a.quant_method.apply_grouped_wo_a(self.wo_a, o)
+                elif isinstance(self.wo_a.quant_method, Fp8LinearMethod) and (
                     self.quant_config.weight_block_size is not None
                 ):
                     o_fp8, o_s = sglang_per_token_group_quant_fp8(
@@ -6782,6 +6791,28 @@ class DeepseekV4ForCausalLM(
                     and name.endswith(".wo_a.weight")
                     and loaded_weight.dtype != torch.float8_e4m3fn
                     and not (_is_sail and loaded_weight.dtype == torch.int8)
+                    and not (
+                        _is_sail
+                        and loaded_weight.dtype == torch.uint8
+                        and self.quant_config is not None
+                        and self.quant_config.get_name() == "mxfp4"
+                        and getattr(
+                            self.quant_config, "is_checkpoint_mxfp4_serialized", False
+                        )
+                        and getattr(
+                            params_dict.get(
+                                self.remap_weight_name_to_dpsk_hf_format(
+                                    name,
+                                    is_nextn=is_nextn,
+                                    num_hidden_layers=self.config.num_hidden_layers,
+                                    quant_config=self.quant_config,
+                                )
+                            ),
+                            "dtype",
+                            None,
+                        )
+                        == torch.uint8
+                    )
                 ):
                     raise ValueError(
                         f"FP8 wo_a is enabled but {name} has "
