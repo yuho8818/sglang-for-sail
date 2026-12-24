@@ -115,7 +115,33 @@ def dequantize_k_cache_paged_dsv4(
         num_tokens = page_table_1_flattened.shape[0]
         assert out.shape == (num_tokens, 1, 512)
         _check_e4m3_gather_output(page_table_1_flattened, out)
-        if num_tokens:
+        if num_tokens >= 32768 and is_sail_runtime():
+            _gather_uniform_fp8_pairs[(triton.cdiv(num_tokens, 2),)](
+                quant_k_cache.view(torch.float8_e4m3fn),
+                page_table_1_flattened.contiguous(),
+                out,
+                num_tokens,
+                out.stride(0),
+                num_warps=1,
+            )
+        elif (
+            num_tokens
+            and quant_k_cache.shape[0] > 0
+            and page_size > 0
+            and out.stride(0) % 4 == 0
+            and out.storage_offset() % 4 == 0
+            and quant_k_cache.storage_offset() % 4 == 0
+            and is_sail_runtime()
+        ):
+            _gather_uniform_fp8_small_pairs[(triton.cdiv(num_tokens, 2),)](
+                quant_k_cache.view(torch.float8_e4m3fn),
+                page_table_1_flattened.contiguous(),
+                out,
+                num_tokens,
+                out.stride(0),
+                num_warps=1,
+            )
+        elif num_tokens:
             _gather_uniform_fp8_to_e4m3[(num_tokens,)](
                 quant_k_cache.view(torch.float8_e4m3fn),
                 page_table_1_flattened.contiguous(),
@@ -451,6 +477,32 @@ def _dequantize_k_cache_paged_kernel(
         rope_data,
         mask=tmask[:, None],
     )
+
+
+@triton.jit(do_not_specialize=["N", "STRIDE"])
+def _gather_uniform_fp8_pairs(CACHE, IDS, OUT, N, STRIDE):
+    # A single warp handles two 512-byte rows. Mask the odd tail on both sides.
+    rows = tl.program_id(0).to(tl.int64) * 2 + tl.arange(0, 2)
+    valid = rows < N
+    ids = tl.load(IDS + rows, valid, 0).to(tl.int64)
+    cols = tl.arange(0, 512)
+    values = tl.load(CACHE + ids[:, None] * 512 + cols[None, :], mask=valid[:, None])
+    rounded = values.to(tl.bfloat16).to(OUT.type.element_ty)
+    tl.store(OUT + rows[:, None] * STRIDE + cols[None, :], rounded, valid[:, None])
+
+
+@triton.jit
+def _gather_uniform_fp8_small_pairs(CACHE, IDS, OUT, N, STRIDE):
+    # For an odd tail, the spare lane group reads row zero from a nonempty
+    # cache. Mask both the ID load and the output store, not the FP8 load.
+    rows = tl.program_id(0) * 2 + tl.arange(0, 2)
+    valid = rows < N
+    ids = tl.load(IDS + rows, mask=valid, other=0).to(tl.int64)
+    cols = tl.arange(0, 512)
+    values = tl.load(CACHE + ids[:, None] * 512 + cols[None, :])
+    rounded = values.to(tl.bfloat16).to(OUT.type.element_ty)
+    offsets = rows[:, None].to(tl.int64) * STRIDE + cols[None, :]
+    tl.store(OUT + offsets, rounded, mask=valid[:, None])
 
 
 @triton.jit(do_not_specialize=["STRIDE"])
