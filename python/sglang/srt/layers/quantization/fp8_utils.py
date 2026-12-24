@@ -3121,6 +3121,7 @@ def apply_fp8_linear(
     pad_output: Optional[bool] = None,
     compressed_tensor_quant: bool = False,
     pre_quant_output_dtype: Optional[torch.dtype] = None,
+    ppu_packed: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
 ) -> torch.Tensor:
     # Note: we pad the input because torch._scaled_mm is more performant
     # for matrices with batch dimension > 16.
@@ -3256,6 +3257,11 @@ def apply_fp8_linear(
             dtype=torch.bfloat16,
             device=qinput.device,
         )
+        if ppu_packed is not None:
+            from sglang.srt.layers.ppu_dsv41_packed import project
+
+            if project(qinput, x_scale, ppu_packed, out):
+                return out.view(*output_shape).to(output_dtype)
         gemm_nt_f8f8bf16(
             qinput,
             x_scale,
