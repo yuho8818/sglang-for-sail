@@ -1,9 +1,10 @@
-"""CPU regression for the Verify-only packet Q-B load and ABI."""
+"""CPU regression for the packet Q-B load and ABI."""
 
 import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import pytest
 import torch
 
 from sglang.srt.layers import ppu_dsv41_qkv as qkv
@@ -61,8 +62,8 @@ def test_verify_packet_has_private_combined_weights_and_stable_reload(monkeypatc
         ),
     )
     main_pointer, index_pointer = main.weight.data_ptr(), index.weight.data_ptr()
-    qkv.prepare_verify_q8(attn)
-    api, _, (weights, scale) = attn._verify_q8_weights
+    qkv.prepare_packet_qkv(attn)
+    api, _, (weights, scale) = attn._packet_qkv_weights
     assert api is packet
     assert weights.data_ptr() not in (main_pointer, index_pointer)
     torch.testing.assert_close(
@@ -75,9 +76,9 @@ def test_verify_packet_has_private_combined_weights_and_stable_reload(monkeypatc
         scale, torch.cat((main.weight_scale, index.weight_scale))
     )
     index.weight_scale.fill_(2)
-    qkv.prepare_verify_q8(attn)
-    assert attn._verify_q8_weights[2][0] is weights
-    assert attn._verify_q8_weights[2][1] is scale
+    qkv.prepare_packet_qkv(attn)
+    assert attn._packet_qkv_weights[2][0] is weights
+    assert attn._packet_qkv_weights[2][1] is scale
     assert (main.weight.data_ptr(), index.weight.data_ptr()) == (
         main_pointer,
         index_pointer,
@@ -85,11 +86,21 @@ def test_verify_packet_has_private_combined_weights_and_stable_reload(monkeypatc
     torch.testing.assert_close(scale[16:], index.weight_scale)
 
 
-def test_verify_packet_uses_native_query_positions_and_separate_indexer_q(monkeypatch):
+@pytest.mark.parametrize(
+    "mode,rows,dtype",
+    [
+        (ForwardMode.TARGET_VERIFY, 256, torch.float8_e4m3fn),
+        (ForwardMode.EXTEND, 4096, torch.float8_e4m3fn),
+        (ForwardMode.EXTEND, 4225, torch.bfloat16),
+    ],
+)
+def test_packet_uses_consumer_positions_and_separate_indexer_q(
+    monkeypatch, mode, rows, dtype
+):
     packet = Mock()
     norm = torch.ones(1280, dtype=torch.bfloat16)
     attn = SimpleNamespace(
-        _verify_q8_weights=(packet, (norm, norm), (norm, norm)),
+        _packet_qkv_weights=(packet, (norm, norm), (norm, norm)),
         layer_id=2,
         compress_ratio=1,
         q_norm=SimpleNamespace(weight=norm),
@@ -98,13 +109,13 @@ def test_verify_packet_uses_native_query_positions_and_separate_indexer_q(monkey
         indexer=object(),
         eps=1e-6,
     )
-    x = torch.empty(256, 5120, dtype=torch.bfloat16)
+    x = torch.empty(rows, 5120, dtype=torch.bfloat16)
     quant = Mock(return_value=(object(), object()))
     monkeypatch.setattr(qkv, "sglang_per_token_quant_fp8", quant)
-    positions = torch.arange(256, dtype=torch.int32)
-    slots = torch.arange(256, dtype=torch.int64)
+    positions = torch.arange(rows, dtype=torch.int32)
+    slots = torch.arange(rows, dtype=torch.int64)
     backend = SimpleNamespace(
-        native_q_projection_positions=Mock(return_value=positions),
+        q_projection_plan=Mock(return_value=(positions, dtype)),
         get_swa_out_cache_loc=Mock(return_value=slots),
     )
     cache = torch.empty(2, 16 * 512, dtype=torch.float8_e4m3fn)
@@ -115,21 +126,35 @@ def test_verify_packet_uses_native_query_positions_and_separate_indexer_q(monkey
         get_swa_key_page_size=lambda: 16,
         wait_layer_transfer=Mock(),
     )
-    batch = SimpleNamespace(forward_mode=ForwardMode.TARGET_VERIFY)
-    assert qkv.try_project_verify_q8(attn, x[:128], None, batch, backend, pool) is None
+    batch = SimpleNamespace(forward_mode=mode)
+    assert qkv.try_project_packet_qkv(attn, x[:128], None, batch, backend, pool) is None
     batch.forward_mode = ForwardMode.DECODE
-    assert qkv.try_project_verify_q8(attn, x, None, batch, backend, pool) is None
-    batch.forward_mode = ForwardMode.TARGET_VERIFY
+    assert qkv.try_project_packet_qkv(attn, x, None, batch, backend, pool) is None
+    batch.forward_mode = mode
+    if mode == ForwardMode.EXTEND:
+        assert (
+            qkv.try_project_packet_qkv(attn, x[:4095], None, batch, backend, pool)
+            is None
+        )
+        attn.indexer = None
+        assert qkv.try_project_packet_qkv(attn, x, None, batch, backend, pool) is None
+        attn.indexer = object()
     packet.assert_not_called()
     quant.assert_not_called()
 
-    q, index_q = qkv.try_project_verify_q8(attn, x, None, batch, backend, pool)
-    backend.native_q_projection_positions.assert_called_once_with(
-        batch, 2, 1, 256, fused_qkv=True
-    )
+    xq = None
+    if mode == ForwardMode.EXTEND:
+        xq = qkv.mhc.HcTokenFP8Input(
+            torch.empty_like(x, dtype=torch.float8_e4m3fn), torch.ones(rows, 1), x.dtype
+        )
+    q, index_q = qkv.try_project_packet_qkv(attn, x, xq, batch, backend, pool)
+    if xq is not None:
+        quant.assert_not_called()
+        assert packet.call_args.args[0][0] is xq.values
+    backend.q_projection_plan.assert_called_once_with(batch, 2, 1, rows, fused_qkv=True)
     pool.wait_layer_transfer.assert_called_once_with(2)
-    assert q.shape == (256, 64, 512) and q.dtype == torch.float8_e4m3fn
-    assert index_q.shape == (256, 4096) and index_q.dtype == torch.bfloat16
+    assert q.shape == (rows, 64, 512) and q.dtype == dtype
+    assert index_q.shape == (rows, 4096) and index_q.dtype == torch.bfloat16
     args, kwargs = packet.call_args
     assert args[3] is norm and args[5] is positions
     torch.testing.assert_close(args[7], slots.int())

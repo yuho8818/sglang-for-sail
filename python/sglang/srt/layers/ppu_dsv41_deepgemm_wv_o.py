@@ -68,8 +68,26 @@ def prepare_projection(attn, device, a, sa):
     return fuse, (a, sa), (b, sb)
 
 
+def run_wv_o(fuse, inputs, wv, o, y):
+    # Older wheels and the general plan use int32 offsets into [M, 8192].
+    # Bound their launches without copying the context or its per-head scales.
+    limit = (2**31 - 1) // 8192
+    if y.shape[0] <= limit:
+        fuse(inputs, wv, o, y)
+        return
+
+    x, sx = inputs
+    start = 0
+    while y.shape[0] - start > limit:
+        # Four 49152-row workspaces leave at least 64K rows for the last call.
+        end = start + 4 * 49152
+        fuse((x[start:end], sx[start:end]), wv, o, y[start:end])
+        start = end
+    fuse((x[start:], sx[start:]), wv, o, y[start:])
+
+
 def project_prepared(x, sx, projection):
-    if x.ndim != 3 or not x.is_cuda or not 0 < x.shape[0] <= 262143:
+    if x.ndim != 3 or not x.is_cuda or x.shape[0] == 0:
         return None
     m = x.shape[0]
     if sx.shape == (m, 8):
@@ -81,7 +99,7 @@ def project_prepared(x, sx, projection):
         return None
     fuse, wv, o = projection
     y = x.new_empty((m, 5120), dtype=torch.bfloat16)
-    fuse((x, sx), wv, o, y)
+    run_wv_o(fuse, (x, sx), wv, o, y)
     return ProjectedOutput(y)
 
 

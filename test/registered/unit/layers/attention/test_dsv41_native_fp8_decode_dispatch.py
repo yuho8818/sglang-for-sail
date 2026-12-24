@@ -143,7 +143,7 @@ def test_sail_prefill_passes_rotated_query_as_a_view():
         assert mega.prefill.call_args.kwargs["q"].shape == (17, 64, 512)
 
 
-def test_fused_packet_qkv_only_uses_fixed_256_row_verify():
+def test_fused_packet_qkv_keeps_verify_fixed_at_256_rows():
     from sglang.kernels.ops import attention
     from sglang.srt.layers.attention import deepseek_v4_mega_backend as mega
     from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -184,3 +184,65 @@ def test_fused_packet_qkv_only_uses_fixed_256_row_verify():
         batch.forward_mode = ForwardMode.TARGET_VERIFY
         api.supports_native_fp8_rotated_query.return_value = False
         assert pos(batch, 0, 0, 256, fused_qkv=True) is None
+
+
+@pytest.mark.parametrize("rows,ratio", [(4096, 1), (4225, 2)])
+def test_indexed_packet_prefill_selects_q_dtype_before_kv_store(rows, ratio):
+    from sglang.kernels.ops import attention
+    from sglang.srt.layers.attention import deepseek_v4_mega_backend as mega
+    from sglang.srt.model_executor.forward_mode import ForwardMode
+
+    backend = object.__new__(mega.DeepseekV4MegaAttnBackend)
+    backend.trtllm_attn = backend.is_dspark_draft = False
+    backend.is_dsv41 = True
+    core = object.__new__(mega.DSV4AttnMetadata)
+    core.positions_casual = torch.arange(rows + 3, dtype=torch.int32)
+    raw = torch.empty((rows, 512), dtype=torch.int32, device="meta")
+    core.c1_sparse_raw_indices = core.c2_sparse_raw_indices = raw
+    backend.forward_metadata = SimpleNamespace(
+        core_attn_metadata=core, late_layer_tail=None
+    )
+    batch = SimpleNamespace(forward_mode=ForwardMode.EXTEND, ragged_verify_layout=None)
+
+    def plan(n=rows, r=ratio):
+        return backend.q_projection_plan(batch, 0, r, n, fused_qkv=True)
+
+    with (
+        mega.envs.SGLANG_OPT_DSV41_MEGA_FP8.override(True),
+        mega.envs.SGLANG_OPT_DSV41_MEGA_FP8_PREFILL.override(True),
+        mock.patch.object(
+            mega,
+            "get_platform",
+            return_value=SimpleNamespace(is_sail=True, device_sm=89),
+        ),
+        mock.patch.object(backend, "_use_sparse_prefill", return_value=True) as sparse,
+        mock.patch.object(attention, "flash_mla_interface", create=True) as api,
+    ):
+        assert plan(4095) is None
+        assert plan(r=0) is None
+        assert plan(rows + 4) is None
+        positions, dtype = plan()
+        assert dtype == torch.float8_e4m3fn
+        assert torch.equal(positions, core.positions[:rows])
+        api.supports_native_fp8_rotated_prefill.assert_called_once_with(640)
+        api.supports_native_fp8_rotated_prefill.return_value = False
+        assert plan()[1] == torch.bfloat16
+        assert backend.native_q_projection_positions(batch, 0, ratio, rows) is None
+        with mega.envs.SGLANG_OPT_DSV41_MEGA_FP8_PREFILL.override(False):
+            assert plan() is None
+        with mega.envs.SGLANG_OPT_DSV41_MEGA_FP8.override(False):
+            assert plan() is None
+        sparse.return_value = False
+        assert plan() is None
+        sparse.return_value = True
+        backend.forward_metadata.late_layer_tail = object()
+        assert plan() is None
+        backend.forward_metadata.late_layer_tail = None
+        for mode in (ForwardMode.MIXED, ForwardMode.TARGET_VERIFY, ForwardMode.DECODE):
+            batch.forward_mode = mode
+            assert plan() is None
+        batch.forward_mode = ForwardMode.EXTEND
+        core.c1_sparse_raw_indices = torch.empty((rows, 2049), device="meta")
+        assert plan(r=1) is None
+        core.c1_sparse_raw_indices = None
+        assert plan(r=1) is None

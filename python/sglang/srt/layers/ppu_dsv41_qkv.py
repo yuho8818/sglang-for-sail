@@ -1,4 +1,4 @@
-"""Fixed-width Target Verify with direct FP8 Q and a 512-byte SWA store."""
+"""Packet Q-B for Target Verify and indexed Prefill with a 512-byte SWA store."""
 
 import logging
 
@@ -6,14 +6,21 @@ import torch
 
 from sglang.kernels.ops.quantization.fp8_kernel import sglang_per_token_quant_fp8
 from sglang.srt.layers.quantization.w8a8_fp8 import W8A8Fp8LinearMethod
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models import deepseek_v4_mhc as mhc
 
 logger = logging.getLogger(__name__)
 
-_VERIFY_ROWS = 256
 _MAIN_Q = 32768
 _INDEX_Q = 4096
 _LORA = 1280
+
+
+def supports_packet_qkv(mode, rows, ratio):
+    if mode.is_target_verify():
+        return rows == 256
+    # Only the indexed packet projection has a tuned long-prefill path.
+    return mode == ForwardMode.EXTEND and rows >= 4096 and ratio in (1, 2)
 
 
 def _channel_weight(attn, linear, rows, cols):
@@ -22,7 +29,7 @@ def _channel_weight(attn, linear, rows, cols):
     return attn._v41f_channel_weight(linear, rows, cols)
 
 
-def prepare_verify_q8(attn):
+def prepare_packet_qkv(attn):
     """Run after the existing Q-B packet preparation, before graph capture."""
     if not (
         attn.is_dsv41
@@ -62,7 +69,7 @@ def prepare_verify_q8(attn):
         tail = _channel_weight(attn, indexer.wq_b, _INDEX_Q, _LORA)
         if tail is None:
             return
-        previous = getattr(attn, "_verify_q8_weights", None)
+        previous = getattr(attn, "_packet_qkv_weights", None)
         if previous is not None:
             qb = previous[2]
             for dst, head, index in zip(qb, main, tail):
@@ -77,29 +84,35 @@ def prepare_verify_q8(attn):
                 ),
                 torch.cat((main[1], tail[1])),
             )
-    attn._verify_q8_weights = (api, qkv, qb)
+    attn._packet_qkv_weights = (api, qkv, qb)
 
 
-def try_project_verify_q8(attn, x, x_quant, batch, backend, pool):
-    weights = getattr(attn, "_verify_q8_weights", None)
-    get_positions = getattr(backend, "native_q_projection_positions", None)
+def try_project_packet_qkv(attn, x, x_quant, batch, backend, pool):
+    if x.ndim != 2:
+        return None
+    rows = x.shape[0]
+    mode = batch.forward_mode
+    weights = getattr(attn, "_packet_qkv_weights", None)
+    get_plan = getattr(backend, "q_projection_plan", None)
     if (
         weights is None
-        or get_positions is None
-        or not batch.forward_mode.is_target_verify()
+        or get_plan is None
+        or not supports_packet_qkv(mode, rows, attn.compress_ratio)
+        or (not mode.is_target_verify() and attn.indexer is None)
         or not pool.uniform_fp8
         or pool.request_window is not None
         or getattr(backend, "pre_kv_store_hook", None) is not None
         or x.dtype != torch.bfloat16
-        or x.shape != (_VERIFY_ROWS, 5120)
+        or x.shape[1] != 5120
         or not x.is_contiguous()
     ):
         return None
 
-    positions = get_positions(
-        batch, attn.layer_id, attn.compress_ratio, _VERIFY_ROWS, fused_qkv=True
-    )
-    if positions is None or positions.device != x.device:
+    plan = get_plan(batch, attn.layer_id, attn.compress_ratio, rows, fused_qkv=True)
+    if plan is None:
+        return None
+    positions, q_dtype = plan
+    if positions.device != x.device:
         return None
 
     api, qkv, qb = weights
@@ -137,7 +150,7 @@ def try_project_verify_q8(attn, x, x_quant, batch, backend, pool):
             and x_quant.output_dtype == torch.bfloat16
             and x_quant.values.shape == x.shape
             and x_quant.values.dtype == torch.float8_e4m3fn
-            and x_quant.scale.shape == (_VERIFY_ROWS, 1)
+            and x_quant.scale.shape == (rows, 1)
             and x_quant.scale.dtype == torch.float32
             and all(
                 t.device == x.device and t.is_contiguous() and t.data_ptr() % 16 == 0
@@ -151,7 +164,7 @@ def try_project_verify_q8(attn, x, x_quant, batch, backend, pool):
 
     slots = backend.get_swa_out_cache_loc(batch)
     if (
-        slots.shape != (_VERIFY_ROWS,)
+        slots.shape != (rows,)
         or slots.dtype not in (torch.int32, torch.int64)
         or not slots.is_contiguous()
         or slots.device != x.device
@@ -160,10 +173,8 @@ def try_project_verify_q8(attn, x, x_quant, batch, backend, pool):
     pool.wait_layer_transfer(attn.layer_id)
     if inputs is None:
         inputs = sglang_per_token_quant_fp8(x)
-    q = x.new_empty((_VERIFY_ROWS, _MAIN_Q), dtype=torch.float8_e4m3fn)
-    index_q = (
-        x.new_empty((_VERIFY_ROWS, _INDEX_Q)) if attn.indexer is not None else None
-    )
+    q = x.new_empty((rows, _MAIN_Q), dtype=q_dtype)
+    index_q = x.new_empty((rows, _INDEX_Q)) if attn.indexer is not None else None
     api(
         inputs,
         qkv,
@@ -179,9 +190,17 @@ def try_project_verify_q8(attn, x, x_quant, batch, backend, pool):
         skip_slot_zero=True,
         **({"index_q": index_q} if index_q is not None else {}),
     )
-    if not getattr(backend, "_fused_qkv_q8_logged", False):
+    log_flag = (
+        "_fused_qkv_q8_logged"
+        if mode.is_target_verify()
+        else "_fused_qkv_q8_prefill_logged"
+    )
+    if not getattr(backend, log_flag, False):
         logger.info(
-            "DSV41_FUSED_QKV_Q8_HIT rows=%d layer=%d", _VERIFY_ROWS, attn.layer_id
+            "DSV41_FUSED_QKV_%s_HIT rows=%d layer=%d",
+            "Q8" if q_dtype == torch.float8_e4m3fn else "BF16",
+            rows,
+            attn.layer_id,
         )
-        backend._fused_qkv_q8_logged = True
-    return q.view(_VERIFY_ROWS, 64, 512), index_q
+        setattr(backend, log_flag, True)
+    return q.view(rows, 64, 512), index_q

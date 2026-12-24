@@ -1809,9 +1809,9 @@ class MQALayer(MqaAttentionBase):
                 envs.SGLANG_EXPERIMENT_PPU_DSV41_FUSED_QKV_Q8.get()
                 and envs.SGLANG_OPT_DSV41_MEGA_FP8.get()
             ):
-                from sglang.srt.layers.ppu_dsv41_qkv import prepare_verify_q8
+                from sglang.srt.layers.ppu_dsv41_qkv import prepare_packet_qkv
 
-                prepare_verify_q8(self)
+                prepare_packet_qkv(self)
 
     @staticmethod
     def _v41f_channel_weight(linear, rows, cols):
@@ -2267,7 +2267,7 @@ class MQALayer(MqaAttentionBase):
             and self.attn_tp_size == 1
             and out is None
             and allow_mxfp8_output
-            and 0 < rows <= 262143
+            and rows > 0
             and o_fp8.shape == (rows, 8, 4096)
             and o_fp8.dtype == torch.float8_e4m3fn
             and o_s.numel() == rows * 8
@@ -2285,9 +2285,12 @@ class MQALayer(MqaAttentionBase):
                     self._log_v41f_projection("packed_wv_o_proj", forward_batch)
                     return packed
 
+            from sglang.srt.layers.ppu_dsv41_deepgemm_wv_o import run_wv_o
+
             # The fused projection returns BF16 hidden states even with FP8 Q.
             y = q.new_empty((rows, 5120), dtype=torch.bfloat16)
-            deep_gemm.experimental.v41f_wv_o_proj(
+            run_wv_o(
+                deep_gemm.experimental.v41f_wv_o_proj,
                 (o_fp8, o_s.view(rows, 8, 1)),
                 self.mega_wo_a,
                 self._v41f_o_weight,
@@ -3640,9 +3643,9 @@ class MQALayer(MqaAttentionBase):
             and _is_sail
             and self.is_dsv41
             and self.use_mega_attention
-            and forward_batch.forward_mode.is_target_verify()
-            and x.shape[0] == 256
             and envs.SGLANG_EXPERIMENT_PPU_DSV41_FUSED_QKV_Q8.get()
+            and forward_batch.forward_mode.is_extend()
+            and not forward_batch.encoder_swa_replay
             and not envs.SGLANG_DSV4_USE_BF16_KV_QUANT_SOURCE.get()
             and not unified
             and not is_cp_active(forward_batch)
@@ -3650,14 +3653,14 @@ class MQALayer(MqaAttentionBase):
             and not in_replay_tail_graph()
         ):
             from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
-            from sglang.srt.layers.ppu_dsv41_qkv import try_project_verify_q8
+            from sglang.srt.layers.ppu_dsv41_qkv import try_project_packet_qkv
 
             if not (
                 is_batch_invariant_mode_enabled()
                 or get_exec().deterministic.enable_deterministic_inference
                 or get_lora().enable_lora
             ):
-                fused = try_project_verify_q8(
+                fused = try_project_packet_qkv(
                     self,
                     x,
                     x_quant,
