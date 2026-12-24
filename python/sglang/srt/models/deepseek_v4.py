@@ -2327,7 +2327,7 @@ class MQALayer(MqaAttentionBase):
             self._v41f_o_weight is not None
             and self.attn_tp_size == 1
             and ((out is None and allow_mxfp8_output) or v41f_direct_out)
-            and 0 < rows <= 262143
+            and rows > 0
             and o_fp8.shape == (rows, 8, 4096)
             and o_fp8.dtype == torch.float8_e4m3fn
             and o_s.numel() == rows * 8
@@ -2351,7 +2351,10 @@ class MQALayer(MqaAttentionBase):
                 if v41f_direct_out
                 else q.new_empty((rows, 5120), dtype=torch.bfloat16)
             )
-            deep_gemm.experimental.v41f_wv_o_proj(
+            from sglang.srt.layers.ppu_dsv41_deepgemm_wv_o import run_wv_o
+
+            run_wv_o(
+                deep_gemm.experimental.v41f_wv_o_proj,
                 (o_fp8, o_s.view(rows, 8, 1)),
                 self.mega_wo_a,
                 self._v41f_o_weight,

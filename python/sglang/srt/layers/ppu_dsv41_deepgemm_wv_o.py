@@ -83,3 +83,21 @@ def try_project(attn, x, sx, a, sa):
         return None
     prepared = prepare_wv_o(attn, x.device, a, sa)
     return None if prepared is None else project_prepared_wv_o(prepared, x, sx)
+
+
+def run_wv_o(fuse, inputs, wv, o, y):
+    # Older wheels and the general plan use int32 offsets into [M, 8192].
+    # Bound their launches without copying the context or its per-head scales.
+    limit = (2**31 - 1) // 8192
+    if y.shape[0] <= limit:
+        fuse(inputs, wv, o, y)
+        return
+
+    x, sx = inputs
+    start = 0
+    while y.shape[0] - start > limit:
+        # Four 49152-row workspaces leave at least 64K rows for the last call.
+        end = start + 4 * 49152
+        fuse((x[start:end], sx[start:end]), wv, o, y[start:end])
+        start = end
+    fuse((x[start:], sx[start:]), wv, o, y[start:])
