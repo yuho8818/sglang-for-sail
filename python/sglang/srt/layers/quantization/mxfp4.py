@@ -419,6 +419,37 @@ class Mxfp4Config(QuantizationConfig):
         )
         from sglang.srt.layers.quantization.w8a8_fp8 import W8A8Fp8Config
 
+        # Only opt in for explicitly channelwise FP8 modules in serialized SAIL models.
+        if (
+            _is_sail
+            and self.is_checkpoint_mxfp4_serialized
+            and prefix
+            and self.fp8_channelwise_layers
+        ):
+            from sglang.srt.layers.quantization.w8a8_fp8 import (
+                SailChannelwiseFP8Head,
+                SailPow2EngramWKV,
+            )
+            from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
+
+            if (
+                prefix in self.fp8_channelwise_layers
+                or prefix.removeprefix("model.") in self.fp8_channelwise_layers
+            ):
+                if isinstance(layer, ParallelLMHead):
+                    return SailChannelwiseFP8Head(
+                        W8A8Fp8Config(is_checkpoint_fp8_serialized=True)
+                    )
+                if (
+                    isinstance(layer, LinearBase)
+                    and prefix.endswith(".engram.wkv")
+                    and os.path.expandvars("$SGLANG_SAIL_ENGRAM_WKV_POW2").lower()
+                    in ("1", "true")
+                ):
+                    return SailPow2EngramWKV(
+                        W8A8Fp8Config(is_checkpoint_fp8_serialized=True), prefix
+                    )
+
         # fp8 channelwise
         if self.fp8_channelwise_layers and should_ignore_layer(
             prefix,
@@ -519,8 +550,37 @@ class Mxfp4LinearMethod(LinearMethodBase):
         layer.weight = Parameter(layer.weight.t(), requires_grad=False)
 
         weight_scale = layer.weight_scale
-        processed_scale = preprocess_mxfp4_scales(weight_scale)
-        layer.weight_scale = Parameter(processed_scale, requires_grad=False)
+        group_rows = getattr(layer, "mxfp4_wo_a_group_rows", None)
+        if group_rows is None:
+            processed_scale = preprocess_mxfp4_scales(weight_scale)
+            layer.weight_scale = Parameter(processed_scale, requires_grad=False)
+        else:
+            # Keep each group's native scale layout and strides.
+            layer.mxfp4_wo_a_scales = torch.nn.ParameterList(
+                Parameter(preprocess_mxfp4_scales(scale.contiguous()), requires_grad=False)
+                for scale in weight_scale.split(group_rows)
+            )
+
+    def apply_grouped_wo_a(self, layer, x: torch.Tensor) -> torch.Tensor:
+        tokens, groups, width = x.shape
+        if groups == 1:
+            return self.apply(layer, x.reshape(tokens, width).contiguous()).unsqueeze(1)
+        rows = layer.mxfp4_wo_a_group_rows
+        weight = layer.weight.t()
+        output = torch.empty(
+            (groups, tokens, rows), dtype=torch.bfloat16, device=x.device
+        )
+        for group, packed_weight in enumerate(weight.split(rows)):
+            codes, scale = downcast_to_mxfp4(x[:, group].contiguous(), axis=1)
+            gemm_nt_f4f4bf16(
+                codes,
+                scale,
+                packed_weight,
+                layer.mxfp4_wo_a_scales[group],
+                None,
+                output[group],
+            )
+        return output.transpose(0, 1).contiguous().to(x.dtype)
 
     def apply(
         self,
