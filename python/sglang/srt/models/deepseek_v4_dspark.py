@@ -1599,6 +1599,16 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         params_dict = dict(self.named_parameters())
         loaded_params = set()
 
+        if (
+            _is_sail
+            and self.quant_config is not None
+            and self.quant_config.get_name() == "mxfp4"
+        ):
+            # The Draft FP8 preprocessor must see only Draft-owned checkpoint weights.
+            weights = (
+                (name, weight) for name, weight in weights if name.startswith("mtp.")
+            )
+
         retained_pairs = set()
         if (
             _is_sail

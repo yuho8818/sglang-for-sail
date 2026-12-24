@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 import torch
@@ -244,6 +245,72 @@ class W8A8Fp8LinearMethod(LinearMethodBase):
             cutlass_fp8_supported=self.cutlass_fp8_supported,
             ppu_packed=getattr(layer, "_ppu_b64", None),
         )
+
+
+class SailChannelwiseFP8Head(W8A8Fp8LinearMethod):
+    """ParallelLMHead exposes [local_vocab, hidden] even after weight loading."""
+
+    def process_weights_after_loading(self, layer):
+        if layer.weight.dtype != torch.float8_e4m3fn or layer.weight_scale.shape != (
+            layer.weight.shape[0],
+            1,
+        ):
+            raise ValueError("Expected a serialized E4M3 LM head with per-row scales")
+        self._reported = False
+
+    def apply(self, layer, x, bias=None):
+        if not self._reported:
+            logging.getLogger(__name__).info(
+                "SAIL FP8 LM head %s", tuple(layer.weight.shape)
+            )
+            self._reported = True
+        return apply_fp8_linear(
+            x,
+            layer.weight.t(),
+            layer.weight_scale,
+            bias=bias,
+        )
+
+
+class SailPow2EngramWKV(W8A8Fp8LinearMethod):
+    """One E4M3 activation group per token, with one FP32 power-of-two scale."""
+
+    def __init__(self, quantization_config, prefix):
+        super().__init__(quantization_config)
+        self.prefix = prefix
+        self._reported = False
+
+    def apply(self, layer, x, bias=None):
+        from sglang.kernels.ops.quantization.fp8_kernel import (
+            _per_token_group_quant_8bit_colmajor,
+        )
+
+        if x.ndim != 2 or x.dtype != torch.bfloat16 or x.shape[1] != 6144:
+            raise ValueError("Expected DeepSeek V4.1 Flash BF16 Engram input [T, 6144]")
+        if x.size(0) == 0:
+            return x.new_empty((0, layer.weight.shape[1]))
+        x = x.contiguous()
+        q = torch.empty_like(x, dtype=torch.float8_e4m3fn)
+        scale = torch.empty((x.size(0), 1), dtype=torch.float32, device=x.device)
+        _per_token_group_quant_8bit_colmajor[(x.size(0),)](
+            x,
+            q,
+            scale,
+            6144,
+            6144,
+            x.size(0),
+            1e-10,
+            bit8_min=-448.0,
+            bit8_max=448.0,
+            BLOCK=8192,
+            num_warps=8,
+            num_stages=1,
+            SCALE_UE8M0=True,
+        )
+        if not self._reported:
+            logging.getLogger(__name__).info("SAIL FP8 pow2 %s", self.prefix)
+            self._reported = True
+        return super().apply(layer, (q, scale, x.dtype), bias=bias)
 
 
 class W8A8FP8MoEMethod(FusedMoEMethodBase):
