@@ -234,6 +234,7 @@ class W8A8Fp8LinearMethod(LinearMethodBase):
                 bias=bias,
                 cutlass_fp8_supported=self.cutlass_fp8_supported,
                 pre_quant_output_dtype=x[2] if len(x) > 2 else None,
+                ppu_packed=getattr(layer, "_ppu_b64", None),
             )
         return apply_fp8_linear(
             x,
@@ -241,6 +242,7 @@ class W8A8Fp8LinearMethod(LinearMethodBase):
             layer.weight_scale,
             bias=bias,
             cutlass_fp8_supported=self.cutlass_fp8_supported,
+            ppu_packed=getattr(layer, "_ppu_b64", None),
         )
 
 

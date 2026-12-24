@@ -2040,6 +2040,14 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             attn = stage.self_attn
             attn.setup_mega_attention()
             stage.refresh_mhc_norm_weight_cache()
+            if (
+                _is_sail
+                and envs.SGLANG_OPT_PPU_DSV41_PACKED_SHARED.get()
+                and envs.SGLANG_SAIL_DEEPGEMM_DENSE.get()
+            ):
+                from sglang.srt.layers.ppu_dsv41_packed import prepare_shared
+
+                prepare_shared(getattr(stage.mlp, "shared_experts", None), draft=True)
             if getattr(attn, "draft_mega_wv", None) is not None:
                 from sglang.kernels.ops.attention.dsv4.rope import (
                     precompute_cos_sin_table,

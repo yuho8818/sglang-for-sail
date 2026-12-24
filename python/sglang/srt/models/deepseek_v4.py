@@ -2337,6 +2337,14 @@ class MQALayer(MqaAttentionBase):
         ):
             import deep_gemm
 
+            if not v41f_direct_out and envs.SGLANG_OPT_PPU_DSV41_PACKED_WO.get():
+                from sglang.srt.layers.ppu_dsv41_packed import output_projection
+
+                packed = output_projection(self, o_fp8, o_s.view(rows, 8, 1))
+                if packed is not None:
+                    self._log_v41f_projection("packed_wv_o_proj", forward_batch)
+                    return packed
+
             # The projection always returns BF16, including when Q is FP8.
             y = (
                 out
@@ -6619,6 +6627,23 @@ class DeepseekV4ForCausalLM(
                 if _is_sail:
                     module._refresh_wo_a_channel_einsum_args()
                 module.setup_mega_attention()
+                if (
+                    _is_sail
+                    and getattr(module, "_v41f_o_weight", None) is not None
+                    and envs.SGLANG_OPT_PPU_DSV41_PACKED_WO.get()
+                ):
+                    from sglang.srt.layers.ppu_dsv41_packed import prepare_output
+
+                    prepare_output(module)
+            elif (
+                _is_sail
+                and envs.SGLANG_OPT_PPU_DSV41_PACKED_SHARED.get()
+                and isinstance(module, deepseek_v2.DeepseekV2MoE)
+                and envs.SGLANG_SAIL_DEEPGEMM_DENSE.get()
+            ):
+                from sglang.srt.layers.ppu_dsv41_packed import prepare_shared
+
+                prepare_shared(getattr(module, "shared_experts", None))
 
         if is_nextn:
             return
