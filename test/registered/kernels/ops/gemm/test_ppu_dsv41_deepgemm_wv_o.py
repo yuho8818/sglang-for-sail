@@ -15,6 +15,27 @@ from sglang.test.test_utils import CustomTestCase
 register_ppu_ci(est_time=60, suite="extra-test-1-gpu-ppu")
 
 
+class TestLongWvO(unittest.TestCase):
+    def test_legacy_launch_bounds_and_offsets(self):
+        for rows in (262143, 262144, 262145, 500001):
+            x = torch.empty((rows, 8, 4096), dtype=torch.float8_e4m3fn, device="meta")
+            sx = torch.empty((rows, 8, 1), device="meta")
+            y = torch.empty((rows, 5120), dtype=torch.bfloat16, device="meta")
+            offset = 0
+
+            def launch(inputs, wv, wo, out):
+                nonlocal offset
+                n = out.shape[0]
+                self.assertTrue(0 < n <= 262143)
+                for view, original in zip((*inputs, out), (x, sx, y)):
+                    self.assertEqual(view.shape[0], n)
+                    self.assertEqual(view.storage_offset(), offset * original.stride(0))
+                offset += n
+
+            fused.run_wv_o(launch, (x, sx), None, None, y)
+            self.assertEqual(offset, rows)
+
+
 @unittest.skipUnless(is_sail(), "requires PPU")
 class TestDeepGemmWvO(CustomTestCase):
     @torch.inference_mode()
