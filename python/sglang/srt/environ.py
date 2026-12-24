@@ -2303,7 +2303,8 @@ class Envs:
     # Use native E4M3 QK/PV for DSV4.1 Mega prefill on SAIL with a compatible
     # FlashMLA wheel. The persistent KV cache and decode path are unchanged.
     SGLANG_OPT_DSV41_MEGA_FP8_PREFILL = EnvBool(False)
-    # Use the uniform-FP8 packet QKV producer for fixed 128/256/512-row Verify.
+    # Use the uniform-FP8 packet QKV producer for fixed 128/256/512-row Verify and indexed
+    # Prefill (M >= 4096) with native FP8 MegaAttention prefill enabled.
     SGLANG_EXPERIMENT_PPU_DSV41_FUSED_QKV_Q8 = EnvBool(False)
     # Auto-enable only on SAIL; requires vendor-supported SM80+ and MegaMHC API.
     SGLANG_OPT_DSV41_MEGA_MHC_PREFILL = EnvBool(_default_sail)
