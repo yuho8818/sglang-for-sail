@@ -421,6 +421,12 @@ class DeepseekV2MLP(nn.Module):
             down_output = gate_up.new_empty(
                 (M, self.down_proj.output_size), dtype=torch.bfloat16
             )
+            packed = getattr(self.down_proj, "_ppu_b64", None)
+            if packed is not None:
+                from sglang.srt.layers.ppu_dsv41_packed import project
+
+                if project(down_input_fp8, down_input_scale, packed, down_output):
+                    return down_output
             deep_gemm_wrapper.gemm_nt_f8f8bf16(
                 (down_input_fp8, down_input_scale),
                 (self.down_proj.weight.t(), self.down_proj.weight_scale),
