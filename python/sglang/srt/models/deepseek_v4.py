@@ -1673,6 +1673,7 @@ class MQALayer(MqaAttentionBase):
 
             self.mega_cos_sin_cache = precompute_cos_sin_table(**self.rope_kwargs)
         self.mega_wo_a = None
+        self.mega_mxfp4_wo_a = False
         self.mega_wo_a_recipe = (1, 1, 32)
         self.mega_wq_b_permuted = False
         self._v41f_reported = set()
@@ -1767,6 +1768,15 @@ class MQALayer(MqaAttentionBase):
             prepare_packet_q_b = True
         G, R = self.n_local_groups, self.o_lora_rank
         if _is_sail:
+            from sglang.srt.layers.quantization.mxfp4 import Mxfp4LinearMethod
+
+            self.mega_mxfp4_wo_a = isinstance(
+                self.wo_a.quant_method, Mxfp4LinearMethod
+            )
+        if self.mega_mxfp4_wo_a:
+            # The grouped MXFP4 projection consumes the checkpoint's original layout.
+            self.mega_wo_a = None
+        elif _is_sail:
             # PPU DeepGEMM has no per-32 UE8M0 einsum, so MegaAttention emits one
             # fp32 scale per (token, wv group) and wo_a runs as per-token x
             # per-channel fp8_einsum. Preserve checkpoint FP8 values and scales;
@@ -1828,6 +1838,7 @@ class MQALayer(MqaAttentionBase):
         if (
             wv_o_enabled
             and not self.wo_b.use_decode_attn_tp
+            and self.mega_wo_a is not None
             and self.mega_wo_a[0].shape == (8, 1024, 4096)
         ):
             weight = self._v41f_channel_weight(self.wo_b, 5120, 8192)
@@ -2198,7 +2209,11 @@ class MQALayer(MqaAttentionBase):
         )
 
     def _mega_mxfp8_output(self, rows: int) -> bool:
-        return self.wo_b.deepgemm_mxfp8_input and mhc.fused_mxfp8_rows(rows)
+        return (
+            not self.mega_mxfp4_wo_a
+            and self.wo_b.deepgemm_mxfp8_input
+            and mhc.fused_mxfp8_rows(rows)
+        )
 
     def _mega_core(
         self,
@@ -2225,6 +2240,17 @@ class MQALayer(MqaAttentionBase):
         groups = self.n_local_groups
         rows = data.shape[0]
         o_fp8, o_s = data[:, :groups], scale[:, :groups]
+        if self.mega_mxfp4_wo_a:
+            # MegaAttention emits inverse-rotated E4M3 context in tile-major order.
+            # Restore the checkpoint's head-major order before W4A4 quantization.
+            context = (o_fp8.float() * o_s.reshape(rows, groups, 1)).to(torch.bfloat16)
+            context = context.reshape(rows, groups, 16, 8, 32).transpose(-3, -2)
+            context = context.reshape(rows, groups, 4096)
+            projected = self.wo_a.quant_method.apply_grouped_wo_a(self.wo_a, context)
+            if out is not None:
+                out.copy_(projected)
+                return out
+            return projected
         # Preserve the existing MXFP8 handoff when it is selected for wo_b.
         if out is None and allow_mxfp8_output and self._mega_mxfp8_output(rows):
             out = mhc.empty_deepgemm_mxfp8_pair(
