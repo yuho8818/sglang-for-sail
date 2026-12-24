@@ -2398,6 +2398,9 @@ class Envs:
     # DSv4.1 on SAIL SM89 with MegaAttention, attention TP=1 and DeepGEMM v41f_wv_o_proj.
     # Enabled by default on SAIL; set to 0 to opt out.
     SGLANG_OPT_V41F_WV_O = EnvBool(_default_sail)
+    # M890P static FP8 layouts. Opt in before weight loading and graph capture.
+    SGLANG_OPT_PPU_DSV41_PACKED_WO = EnvBool(False)
+    SGLANG_OPT_PPU_DSV41_PACKED_SHARED = EnvBool(False)
     SGLANG_OPT_BF16_FP32_GEMM_ALGO = EnvStr("cublas")
     SGLANG_OPT_FUSE_WQA_WKV = EnvBool(True)
     # DSpark decode: build the verify window and the draft anchor column in one
