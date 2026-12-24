@@ -145,7 +145,11 @@ def _use_benchmark_random_routing(moe, forward_batch) -> bool:
             and forward_batch.spec_algorithm is not None
             and forward_batch.spec_algorithm.is_dspark()
         )
-    return mode.is_decode() or mode.is_target_verify()
+    return (
+        mode.is_decode()
+        or mode.is_target_verify()
+        or mode.is_extend_or_draft_extend_or_mixed()
+    )
 
 
 def should_use_mega_gate(moe, hidden_states: torch.Tensor, forward_batch) -> bool:

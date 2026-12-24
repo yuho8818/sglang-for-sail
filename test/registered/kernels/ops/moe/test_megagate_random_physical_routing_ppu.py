@@ -50,8 +50,14 @@ class TestMegaGatePhysicalRouting(CustomTestCase):
                         False,
                         ForwardMode.EXTEND,
                         SpeculativeAlgorithm.DSPARK,
-                        False,
+                        True,
                     ),
+                    (False, False, ForwardMode.EXTEND, None, True),
+                    (False, False, ForwardMode.MIXED, None, True),
+                    (False, True, ForwardMode.EXTEND, None, False),
+                    (True, False, ForwardMode.EXTEND, None, False),
+                    (False, False, ForwardMode.IDLE, None, False),
+                    (False, False, ForwardMode.DRAFT_EXTEND_V2, None, False),
                     (True, False, ForwardMode.IDLE, SpeculativeAlgorithm.DSPARK, False),
                 ):
                     moe = SimpleNamespace(
@@ -68,6 +74,9 @@ class TestMegaGatePhysicalRouting(CustomTestCase):
 
     def test_mega_gate_random_physical_ids_after_graph_replay(self):
         self._check_random_graph_replay(64, 384, 448, 6)
+
+    def test_prefill_random_physical_ids_after_graph_replay(self):
+        self._check_random_graph_replay(4097, 384, 416, 6)
 
     def test_dspark_draft_top3_random_physical_ids_after_graph_replay(self):
         self._check_random_graph_replay(256, 128, 128, 3)
