@@ -50,7 +50,11 @@ def test_native_prefill_workspace_dtype_invalidates_compressed_head():
         sparse_prefill_cache=NS(
             swa_token_ids=token_ids,
             swa_page_size=1,
-            layer_inputs=lambda *_: (token_ids, indices[0], lengths),
+            layer_inputs=lambda *_, layer_id=None, index_sources=frozenset(): (
+                token_ids,
+                indices[0],
+                lengths,
+            ),
         )
     )
     metadata = NS(positions=torch.zeros(1, dtype=torch.int32))
