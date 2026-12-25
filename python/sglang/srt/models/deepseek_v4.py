@@ -2243,12 +2243,15 @@ class MQALayer(MqaAttentionBase):
         rows = data.shape[0]
         o_fp8, o_s = data[:, :groups], scale[:, :groups]
         if self.mega_mxfp4_wo_a:
-            # MegaAttention emits inverse-rotated E4M3 context in tile-major order.
-            # Restore the checkpoint's head-major order before W4A4 quantization.
-            context = (o_fp8.float() * o_s.reshape(rows, groups, 1)).to(torch.bfloat16)
-            context = context.reshape(rows, groups, 16, 8, 32).transpose(-3, -2)
-            context = context.reshape(rows, groups, 4096)
-            projected = self.wo_a.quant_method.apply_grouped_wo_a(self.wo_a, context)
+            method = self.wo_a.quant_method
+            if method.can_batch_wo_a(self.wo_a, o_fp8):
+                projected = method.apply_batched_wo_a(self.wo_a, o_fp8, o_s)
+            else:
+                # Restore head-major order for the existing fallback shapes.
+                context = (o_fp8.float() * o_s.reshape(rows, groups, 1)).to(torch.bfloat16)
+                context = context.reshape(rows, groups, 16, 8, 32).transpose(-3, -2)
+                context = context.reshape(rows, groups, 4096)
+                projected = method.apply_grouped_wo_a(self.wo_a, context)
             if out is not None:
                 out.copy_(projected)
                 return out
@@ -4126,10 +4129,25 @@ class MQALayer(MqaAttentionBase):
             )
             and not should_skip_mlp_all_reduce()
         )
-        o, _ = self.wo_b(
-            o.flatten(1) if isinstance(o, torch.Tensor) else o,
-            skip_all_reduce=defer_all_reduce,
-        )
+        if isinstance(o, torch.Tensor):
+            from sglang.srt.layers.quantization.mxfp4 import Mxfp4LinearMethod
+
+            # Preserve the grouped GEMM's layout for fused wo_b activation packing.
+            group_major_mxfp4 = (
+                _is_sail
+                and self.attn_tp_size == 1
+                and self.wo_b.input_is_parallel
+                and not self.wo_b.use_decode_attn_tp
+                and o.ndim == 3
+                and o.shape[1:] == (8, 1024)
+                and o.dtype == torch.bfloat16
+                and o.stride(1) == o.shape[0] * 1024
+                and not o.is_contiguous()
+                and isinstance(self.wo_b.quant_method, Mxfp4LinearMethod)
+            )
+            if not group_major_mxfp4:
+                o = o.flatten(1)
+        o, _ = self.wo_b(o, skip_all_reduce=defer_all_reduce)
         if defer_all_reduce:
             return mhc.AttnOutput(o)
         if self.attn_tp_size > 1 and self.attn_tp_size < get_parallel().tp_size:
