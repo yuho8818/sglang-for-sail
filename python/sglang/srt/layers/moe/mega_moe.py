@@ -45,7 +45,7 @@ from sglang.srt.models.deepseek_common.utils import _device_sm
 from sglang.srt.multimodal.dsv41.vl_routing import vision_topk
 from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.utils import is_hip, is_sail, is_sm100_supported
-from sglang.srt.utils.common import ceil_div
+from sglang.srt.utils.common import ceil_div, get_bool_env_var
 
 if TYPE_CHECKING:
     from deep_gemm import SymmBuffer
@@ -526,6 +526,44 @@ def forward_mega_moe(
     else:
         mega_stream_ctx = nullcontext()
 
+    use_ultra_ep = (
+        _is_sail
+        and getattr(moe.experts, "_ultra_ep_manager", None) is not None
+        and ultra_ep.use_for_batch(forward_batch)
+    )
+    prepared_gate = None
+    if (
+        _is_sail
+        and get_bool_env_var("SGLANG_OPT_PPU_SHARED_MXFP4_INPUT_REUSE")
+        and fork_mega_moe
+        and not fused_shared
+        and not use_ultra_ep
+        and num_tokens == 256
+        and forward_batch is not None
+        and forward_batch.forward_mode.is_target_verify()
+        and _mega_moe_mma_type(moe.experts) == "mxf4xmxf4"
+        and getattr(hidden_states, MEGA_MOE_INPUT_TAG, None) is not None
+        and should_use_mega_gate(moe, hidden_states, forward_batch)
+    ):
+        buf = _mega_moe_buffer(moe, use_ultra_ep=False)
+        if _mega_moe_input_in_buffer(hidden_states, buf, num_tokens):
+            direct_input = _shared_mhc_mxfp4_input(
+                moe, hidden_states, direct_buffer=buf
+            )
+            if direct_input is not None:
+                with mega_stream_ctx:
+                    routing = _stage_mega_gate(
+                        moe, hidden_states, forward_batch, input_ids_global, buf, False
+                    )
+                prepared_gate = (buf, routing)
+                # Only in-buffer routing skips pre-dispatch and leaves the
+                # shared operand available to both streams.
+                if routing is not None and routing.in_buffer:
+                    shared_input = direct_input
+                    if not getattr(moe, "_reported_shared_mxfp4_input_reuse", False):
+                        moe._reported_shared_mxfp4_input_reuse = True
+                        logger.info("Shared Gate/Up reuses MegaMHC FP4 input")
+
     shared_stream = None
     schedule = None if fork_mega_moe else _shared_schedule(moe, forward_batch)
     staged_shared = None
@@ -550,12 +588,6 @@ def forward_mega_moe(
             )
         )
 
-    use_ultra_ep = (
-        _is_sail
-        and getattr(moe.experts, "_ultra_ep_manager", None) is not None
-        and ultra_ep.use_for_batch(forward_batch)
-    )
-
     # The recorder's row has logical width. With replicas, keep the sender
     # histogram from top-k instead of passing that row to the physical kernel.
     record = nullcontext() if use_ultra_ep else _record_mega_moe_recv_counts(moe)
@@ -569,6 +601,7 @@ def forward_mega_moe(
             eplb_load_row=eplb_load_row,
             use_ultra_ep=use_ultra_ep,
             staged_shared=staged_shared,
+            prepared_gate=prepared_gate,
         )
 
     if schedule == "front":
@@ -697,15 +730,16 @@ def _mega_moe_input_in_buffer(rows: torch.Tensor, buf, num_tokens: int) -> bool:
     return tag is not None and tag[0] is buf and tag[1] == num_tokens
 
 
-def _shared_mhc_mxfp4_input(moe, hidden_states):
+def _shared_mhc_mxfp4_input(moe, hidden_states, direct_buffer=None):
     rows = hidden_states.shape[0]
     source = getattr(hidden_states, MEGA_MOE_INPUT_TAG, None)
     gate_up = getattr(getattr(moe, "shared_experts", None), "gate_up_proj", None)
     method = getattr(gate_up, "quant_method", None)
     if (
-        rows != 512
+        rows != (512 if direct_buffer is None else 256)
         or source is None
         or source[1] != rows
+        or (direct_buffer is not None and source[0] is not direct_buffer)
         or not getattr(method, "supports_shared_mhc_mxfp4", False)
         or tuple(hidden_states.shape) != (rows, 5120)
         or hidden_states.dtype != torch.bfloat16
@@ -726,7 +760,13 @@ def _shared_mhc_mxfp4_input(moe, hidden_states):
         or not (codes.is_contiguous() and scales.is_contiguous())
     ):
         return None
-    from sglang.srt.layers.quantization.ppu_shared_mxfp4_input import copy_shared_mxfp4
+    from sglang.srt.layers.quantization.ppu_shared_mxfp4_input import (
+        copy_shared_mxfp4,
+    )
+
+    if direct_buffer is not None:
+        # Dense GEMM still needs the scale columns in physical column-major order.
+        return copy_shared_mxfp4(codes, scales, copy_codes=False)
 
     # The routed pre-dispatch can overwrite the symmetric buffer after fork.
     # Stage a private operand while the previous layer still owns these rows.
@@ -831,20 +871,9 @@ def mega_moe_input_target(
     )
 
 
-def _run_mega_routed(
-    moe: DeepseekV2MoE,
-    hidden_states: torch.Tensor,
-    forward_batch: Optional[ForwardBatch],
-    input_ids_global: Optional[torch.Tensor],
-    num_tokens: int,
-    eplb_load_row: Optional[torch.Tensor] = None,
-    use_ultra_ep: bool = False,
-    staged_shared=None,
-) -> torch.Tensor:
-    hidden_size = moe.config.hidden_size
-    buf = _mega_moe_buffer(moe, use_ultra_ep=use_ultra_ep)
-
-    routing = None
+def _stage_mega_gate(
+    moe, hidden_states, forward_batch, input_ids_global, buf, use_ultra_ep
+):
     if should_use_mega_gate(moe, hidden_states, forward_batch):
         import deep_gemm
 
@@ -861,19 +890,44 @@ def _run_mega_routed(
                 or (
                     _is_sail
                     and mma_type == "mxf4xmxf4"
-                    and _mega_moe_input_in_buffer(hidden_states, buf, num_tokens)
+                    and _mega_moe_input_in_buffer(
+                        hidden_states, buf, hidden_states.shape[0]
+                    )
                 )
             )
             else None
         )
         with _configure_mega_moe_deep_gemm_num_sms(deep_gemm):
-            routing = run_mega_gate(
+            return run_mega_gate(
                 moe,
                 hidden_states,
                 input_ids_global,
                 gate_buf,
                 forward_batch,
             )
+    return None
+
+
+def _run_mega_routed(
+    moe: DeepseekV2MoE,
+    hidden_states: torch.Tensor,
+    forward_batch: Optional[ForwardBatch],
+    input_ids_global: Optional[torch.Tensor],
+    num_tokens: int,
+    eplb_load_row: Optional[torch.Tensor] = None,
+    use_ultra_ep: bool = False,
+    staged_shared=None,
+    prepared_gate=None,
+) -> torch.Tensor:
+    hidden_size = moe.config.hidden_size
+
+    if prepared_gate is None:
+        buf = _mega_moe_buffer(moe, use_ultra_ep=use_ultra_ep)
+        routing = _stage_mega_gate(
+            moe, hidden_states, forward_batch, input_ids_global, buf, use_ultra_ep
+        )
+    else:
+        buf, routing = prepared_gate
 
     if routing is not None:
         topk_ids = routing.topk_ids

@@ -30,13 +30,13 @@ def _copy_shared_mxfp4(
         tl.store(transposed_scales + col[None, :] * ROWS + row[:, None], exponents)
 
 
-def copy_shared_mxfp4(codes, scales):
+def copy_shared_mxfp4(codes, scales, *, copy_codes=True):
     rows, code_cols = codes.shape
     scale_cols = scales.shape[1]
-    copied = torch.empty_like(codes)
+    copied = torch.empty_like(codes) if copy_codes else codes
     transposed = scales.new_empty((scale_cols, rows))
     copy_size, tile = 1024, 16
-    blocks = triton.cdiv(codes.numel(), copy_size)
+    blocks = triton.cdiv(codes.numel(), copy_size) if copy_codes else 0
     _copy_shared_mxfp4[(blocks + rows * scale_cols // tile ** 2,)](
         codes, scales, copied, transposed, rows, code_cols, scale_cols,
         blocks, copy_size, tile, num_warps=4,
