@@ -37,20 +37,39 @@ def _quantize_context(
     inv_scale = 1.0 / exponent.to(tl.float32, bitcast=True)
     values = (blocked * inv_scale).reshape(BLOCK_M, BLOCK_K // 2, 2)
     lo, hi = tl.split(values)
-    codes = tl.inline_asm_elementwise(
-        """
-        {
-            .reg .b8 r;
-            cvt.rn.satfinite.e2m1x2.f32 r, $1, $2;
-            mov.b32 $0, {r, r, r, r};
-        }
-        """,
-        constraints="=r,f,f",
-        args=[hi, lo],
-        dtype=tl.uint8,
-        is_pure=True,
-        pack=1,
-    )
+    if FROM_MEGA and TOKENS == 256 and GROUPS == 8 and not PACK_WO_B:
+        codes = tl.inline_asm_elementwise(
+            """
+            {
+                .reg .b8 a, b, c, d;
+                cvt.rn.satfinite.e2m1x2.f32 a, $1, $5;
+                cvt.rn.satfinite.e2m1x2.f32 b, $2, $6;
+                cvt.rn.satfinite.e2m1x2.f32 c, $3, $7;
+                cvt.rn.satfinite.e2m1x2.f32 d, $4, $8;
+                mov.b32 $0, {a, b, c, d};
+            }
+            """,
+            constraints="=r,f,f,f,f,f,f,f,f",
+            args=[hi, lo],
+            dtype=tl.uint8,
+            is_pure=True,
+            pack=4,
+        )
+    else:
+        codes = tl.inline_asm_elementwise(
+            """
+            {
+                .reg .b8 r;
+                cvt.rn.satfinite.e2m1x2.f32 r, $1, $2;
+                mov.b32 $0, {r, r, r, r};
+            }
+            """,
+            constraints="=r,f,f",
+            args=[hi, lo],
+            dtype=tl.uint8,
+            is_pure=True,
+            pack=1,
+        )
     scale_lo, scale_hi = tl.split(exponent.reshape(BLOCK_M, BLOCK_K // 64, 2))
     exp_codes = ((scale_lo >> 23) | ((scale_hi >> 23) << 8)).to(tl.uint16)
     q_col = tl.program_id(1) * (BLOCK_K // 2) + tl.arange(0, BLOCK_K // 2)
@@ -81,12 +100,13 @@ def quantize_wo_a_context(context, mega_scale=None):
     indices = context.new_empty((groups * tokens,), dtype=torch.int32)
     if tokens:
         scale_t, scale_g = (0, 0) if mega_scale is None else mega_scale.stride()[:2]
-        _quantize_context[(triton.cdiv(tokens, 32), width // 128, groups)](
+        block_m, block_k = (8, 512) if mega_scale is not None and tokens == 256 and groups == 8 else (32, 128)
+        _quantize_context[(triton.cdiv(tokens, block_m), width // block_k, groups)](
             context if mega_scale is None else context.view(torch.uint8),
             context if mega_scale is None else mega_scale,
             codes, scales, row_counts, indices, tokens, groups, width,
             *context.stride(), scale_t, scale_g, mega_scale is not None,
-            BLOCK_M=32, BLOCK_K=128, PACK_WO_B=False, num_warps=4, enable_fp_fusion=False,
+            BLOCK_M=block_m, BLOCK_K=block_k, PACK_WO_B=False, num_warps=4, enable_fp_fusion=False,
         )
     return codes, scales.t(), row_counts, indices
 
