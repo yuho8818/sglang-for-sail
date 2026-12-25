@@ -2236,7 +2236,19 @@ class MQALayer(MqaAttentionBase):
             attn_sink=attn_sink,
             save_kv_cache=False,
             cos_sin_cache=self.mega_cos_sin_cache,
+            mxfp4_output=(
+                self.mega_mxfp4_wo_a
+                and self.n_local_groups == 8
+                and get_bool_env_var("SGLANG_OPT_PPU_ATTN_NATIVE_MXFP4")
+                and self.wo_a.quant_method.can_apply_packed_wo_a(self.wo_a)
+            ),
         )
+        if self.mega_mxfp4_wo_a and data.dtype == torch.uint8 and data.ndim == 2:
+            projected = self.wo_a.quant_method.apply_packed_wo_a(self.wo_a, data, scale)
+            if out is not None:
+                out.copy_(projected)
+                return out
+            return projected
         groups = self.n_local_groups
         rows = data.shape[0]
         o_fp8, o_s = data[:, :groups], scale[:, :groups]
