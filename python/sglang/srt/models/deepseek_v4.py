@@ -4124,10 +4124,25 @@ class MQALayer(MqaAttentionBase):
             )
             and not should_skip_mlp_all_reduce()
         )
-        o, _ = self.wo_b(
-            o.flatten(1) if isinstance(o, torch.Tensor) else o,
-            skip_all_reduce=defer_all_reduce,
-        )
+        if isinstance(o, torch.Tensor):
+            from sglang.srt.layers.quantization.mxfp4 import Mxfp4LinearMethod
+
+            # Preserve the grouped GEMM's layout for fused wo_b activation packing.
+            group_major_mxfp4 = (
+                _is_sail
+                and self.attn_tp_size == 1
+                and self.wo_b.input_is_parallel
+                and not self.wo_b.use_decode_attn_tp
+                and o.ndim == 3
+                and o.shape[1:] == (8, 1024)
+                and o.dtype == torch.bfloat16
+                and o.stride(1) == o.shape[0] * 1024
+                and not o.is_contiguous()
+                and isinstance(self.wo_b.quant_method, Mxfp4LinearMethod)
+            )
+            if not group_major_mxfp4:
+                o = o.flatten(1)
+        o, _ = self.wo_b(o, skip_all_reduce=defer_all_reduce)
         if defer_all_reduce:
             return mhc.AttnOutput(o)
         if self.attn_tp_size > 1 and self.attn_tp_size < get_parallel().tp_size:
