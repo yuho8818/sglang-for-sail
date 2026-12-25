@@ -2241,12 +2241,15 @@ class MQALayer(MqaAttentionBase):
         rows = data.shape[0]
         o_fp8, o_s = data[:, :groups], scale[:, :groups]
         if self.mega_mxfp4_wo_a:
-            # MegaAttention emits inverse-rotated E4M3 context in tile-major order.
-            # Restore the checkpoint's head-major order before W4A4 quantization.
-            context = (o_fp8.float() * o_s.reshape(rows, groups, 1)).to(torch.bfloat16)
-            context = context.reshape(rows, groups, 16, 8, 32).transpose(-3, -2)
-            context = context.reshape(rows, groups, 4096)
-            projected = self.wo_a.quant_method.apply_grouped_wo_a(self.wo_a, context)
+            method = self.wo_a.quant_method
+            if method.can_batch_wo_a(self.wo_a, o_fp8):
+                projected = method.apply_batched_wo_a(self.wo_a, o_fp8, o_s)
+            else:
+                # Restore head-major order for the existing fallback shapes.
+                context = (o_fp8.float() * o_s.reshape(rows, groups, 1)).to(torch.bfloat16)
+                context = context.reshape(rows, groups, 16, 8, 32).transpose(-3, -2)
+                context = context.reshape(rows, groups, 4096)
+                projected = method.apply_grouped_wo_a(self.wo_a, context)
             if out is not None:
                 out.copy_(projected)
                 return out

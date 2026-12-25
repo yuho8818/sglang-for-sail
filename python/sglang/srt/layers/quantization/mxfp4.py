@@ -509,6 +509,8 @@ class Mxfp4LinearMethod(LinearMethodBase):
     ):
         self.prefix = prefix
         self._use_ppu_wo_b_tile = False
+        self.supports_shared_mhc_mxfp4 = False
+        self._reported_shared_mhc_mxfp4 = False
 
     def create_weights(
         self,
@@ -565,6 +567,16 @@ class Mxfp4LinearMethod(LinearMethodBase):
         ):
             device = torch.cuda.get_device_properties(layer.weight.device)
             self._use_ppu_wo_b_tile = (
+                _is_sail and device.multi_processor_count == 39
+            )
+        if (
+            self.prefix.endswith(".shared_experts.gate_up_proj")
+            and layer.weight.is_cuda
+            and tuple(layer.weight.shape) == (2560, 4608)
+            and layer.bias is None
+        ):
+            device = torch.cuda.get_device_properties(layer.weight.device)
+            self.supports_shared_mhc_mxfp4 = (
                 _is_sail and device.multi_processor_count == 39
             )
 
@@ -643,6 +655,16 @@ class Mxfp4LinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ):
+        if self.supports_shared_mhc_mxfp4 and isinstance(x, tuple):
+            from sglang.srt.layers.quantization.ppu_shared_mxfp4_input import SharedMxfp4Input
+
+            if isinstance(x, SharedMxfp4Input):
+                codes, scales = x
+                output = codes.new_empty((codes.shape[0], 4608), dtype=torch.bfloat16)
+                gemm_nt_f4f4bf16(
+                    codes, scales, layer.weight.t(), layer.weight_scale, bias, output
+                )
+                return output
         if bias is not None:
             bias = bias.to(torch.float32)
         if x.ndim == 3:
