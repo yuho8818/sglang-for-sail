@@ -4811,6 +4811,7 @@ class DeepseekV4AttnBackend(
         save_kv_cache: bool = True,
         attn_sink: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
+        mxfp4_output: bool = False,
         **_,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         if self.mtp_enabled and forward_batch.forward_mode.is_idle():
@@ -4972,6 +4973,7 @@ class DeepseekV4AttnBackend(
 
             if cos_sin_cache is not None:
                 return self._forward_mega_decode(
+                    mxfp4_output=mxfp4_output,
                     forward_batch=forward_batch,
                     layer_id=layer_id,
                     compress_ratio=compress_ratio,

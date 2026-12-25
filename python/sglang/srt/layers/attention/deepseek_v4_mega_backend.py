@@ -382,6 +382,7 @@ class DeepseekV4MegaAttnBackend(DeepseekV4AttnBackend):
         forward_batch: Optional[ForwardBatch] = None,
         layer_id: Optional[int] = None,
         compress_ratio: Optional[int] = None,
+        mxfp4_output: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         from sglang.kernels.ops.attention import flash_mla_interface
 
@@ -409,6 +410,10 @@ class DeepseekV4MegaAttnBackend(DeepseekV4AttnBackend):
             swa_topk_lengths,
             extra_topk_lengths,
         )
+        if sparse_rows is not None and (
+            mxfp4_output or getattr(sparse_rows, "mxfp4_output", False)
+        ):
+            sparse_rows.mxfp4_output = mxfp4_output
         data, scale, _ = flash_mla_interface.flash_mla_mega_decode(
             q,
             swa_k_cache,

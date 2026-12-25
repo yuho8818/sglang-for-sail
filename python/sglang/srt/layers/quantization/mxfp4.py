@@ -499,7 +499,7 @@ class Mxfp4LinearMethod(LinearMethodBase):
         32: (64, 64, 128, 32, 32, 3),
         64: (64, 64, 128, 32, 32, 3),
         128: (64, 64, 128, 32, 32, 3),
-        256: (128, 128, 128, 64, 64, 2),
+        256: (128, 64, 128, 64, 32, 2),
         512: (128, 128, 128, 64, 64, 2),
     }
 
@@ -593,6 +593,46 @@ class Mxfp4LinearMethod(LinearMethodBase):
                     preprocess_mxfp4_scales(weight_scale.view(groups, group_rows, -1)),
                     requires_grad=False,
                 )
+                if (
+                    _is_sail
+                    and group_rows == 1024
+                    and layer.weight.is_cuda
+                    and get_bool_env_var("SGLANG_OPT_PPU_ATTN_NATIVE_MXFP4")
+                    and torch.cuda.get_device_properties(
+                        layer.weight.device
+                    ).multi_processor_count == 39
+                ):
+                    layer.register_buffer(
+                        "mxfp4_verify_rows",
+                        torch.full(
+                            (8,), 256, dtype=torch.int32, device=layer.weight.device
+                        ),
+                        persistent=False,
+                    )
+                    layer.register_buffer(
+                        "mxfp4_verify_indices",
+                        torch.arange(
+                            8 * 256, dtype=torch.int32, device=layer.weight.device
+                        ) // 256,
+                        persistent=False,
+                    )
+            if (
+                self.can_apply_packed_wo_a(layer)
+                and get_bool_env_var("SGLANG_OPT_PPU_MXFP4_WO_A_SWIZZLE")
+                and tuple(layer.weight.shape) == (2048, 8192)
+            ):
+                permutation = torch.tensor(
+                    [0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15],
+                    device=layer.weight.device,
+                )
+                rows = torch.arange(group_rows, device=layer.weight.device).view(-1, 16)
+                order = rows[:, permutation].flatten()
+                bank = layer.weight.t().view(groups, group_rows, -1).index_select(1, order)
+                scale = weight_scale.view(groups, group_rows, -1).index_select(1, order)
+                layer.mxfp4_wo_a_swizzled = Parameter(bank, requires_grad=False)
+                layer.mxfp4_wo_a_swizzled_scale = Parameter(
+                    preprocess_mxfp4_scales(scale), requires_grad=False,
+                )
             # Keep each group's native scale layout and strides.
             layer.mxfp4_wo_a_scales = torch.nn.ParameterList(
                 Parameter(preprocess_mxfp4_scales(scale.contiguous()), requires_grad=False)
@@ -624,6 +664,43 @@ class Mxfp4LinearMethod(LinearMethodBase):
             indices,
             group_rows,
         )
+        return output.view(groups, tokens, rows).transpose(0, 1)
+
+    @staticmethod
+    def can_apply_packed_wo_a(layer) -> bool:
+        return hasattr(layer, "mxfp4_verify_indices")
+
+    def apply_packed_wo_a(self, layer, codes: torch.Tensor, scales: torch.Tensor):
+        tokens, groups = 256, 8
+        rows = layer.mxfp4_wo_a_group_rows
+        output = torch.empty(
+            (groups * tokens, rows), dtype=torch.bfloat16, device=codes.device
+        )
+        swizzled = getattr(layer, "mxfp4_wo_a_swizzled", None)
+        if swizzled is not None:
+            import deep_gemm
+
+            if not getattr(self, "_reported_native_mxfp4_swizzle", False):
+                self._reported_native_mxfp4_swizzle = True
+                print("Direct MXFP4 uses grouped wo_a swizzled writeback", flush=True)
+            deep_gemm.m_grouped_fp4_gemm_nt_nopad(
+                (codes, scales.t()),
+                (swizzled, layer.mxfp4_wo_a_swizzled_scale),
+                None,
+                output,
+                layer.mxfp4_verify_indices,
+                layer.mxfp4_verify_rows,
+                swizzle_b=True,
+            )
+        else:
+            deep_gemm_wrapper.grouped_gemm_nt_f4f4bf16_nopad(
+                (codes, scales.t()),
+                (layer.weight.t().view(groups, rows, -1), layer.mxfp4_wo_a_group_scale),
+                None,
+                output,
+                layer.mxfp4_verify_indices,
+                layer.mxfp4_verify_rows,
+            )
         return output.view(groups, tokens, rows).transpose(0, 1)
 
     def apply_grouped_wo_a(self, layer, x: torch.Tensor) -> torch.Tensor:
