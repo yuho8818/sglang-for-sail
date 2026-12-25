@@ -494,11 +494,21 @@ class Mxfp4Config(QuantizationConfig):
 
 
 class Mxfp4LinearMethod(LinearMethodBase):
+    _logged_ppu_wo_b_tile = False
+    _ppu_wo_b_tiles = {
+        32: (64, 64, 128, 32, 32, 3),
+        64: (64, 64, 128, 32, 32, 3),
+        128: (64, 64, 128, 32, 32, 3),
+        256: (128, 128, 128, 64, 64, 2),
+        512: (128, 128, 128, 64, 64, 2),
+    }
+
     def __init__(
         self,
         prefix: str,
     ):
         self.prefix = prefix
+        self._use_ppu_wo_b_tile = False
 
     def create_weights(
         self,
@@ -548,6 +558,15 @@ class Mxfp4LinearMethod(LinearMethodBase):
 
     def process_weights_after_loading(self, layer):
         layer.weight = Parameter(layer.weight.t(), requires_grad=False)
+        if (
+            self.prefix.endswith(".wo_b")
+            and layer.weight.is_cuda
+            and tuple(layer.weight.shape) == (4096, 5120)
+        ):
+            device = torch.cuda.get_device_properties(layer.weight.device)
+            self._use_ppu_wo_b_tile = (
+                _is_sail and device.multi_processor_count == 39
+            )
 
         weight_scale = layer.weight_scale
         group_rows = getattr(layer, "mxfp4_wo_a_group_rows", None)
@@ -555,14 +574,50 @@ class Mxfp4LinearMethod(LinearMethodBase):
             processed_scale = preprocess_mxfp4_scales(weight_scale)
             layer.weight_scale = Parameter(processed_scale, requires_grad=False)
         else:
+            # Prepack once for the native grouped GEMM and preserve the single-group fallback.
+            groups = weight_scale.shape[0] // group_rows
+            if groups == 8 and layer.weight.shape[0] == 2048:
+                layer.mxfp4_wo_a_group_scale = Parameter(
+                    preprocess_mxfp4_scales(weight_scale.view(groups, group_rows, -1)),
+                    requires_grad=False,
+                )
             # Keep each group's native scale layout and strides.
             layer.mxfp4_wo_a_scales = torch.nn.ParameterList(
                 Parameter(preprocess_mxfp4_scales(scale.contiguous()), requires_grad=False)
                 for scale in weight_scale.split(group_rows)
             )
 
+    @staticmethod
+    def can_batch_wo_a(layer, x: torch.Tensor) -> bool:
+        tokens, groups, width = x.shape
+        return (
+            groups == 8
+            and width == 4096
+            and tokens in (32, 64, 128, 192, 256, 512, 1024)
+            and getattr(layer, "mxfp4_wo_a_group_scale", None) is not None
+        )
+
+    def apply_batched_wo_a(self, layer, x: torch.Tensor, mega_scale=None):
+        from sglang.srt.layers.quantization.ppu_wo_a_mxfp4 import quantize_wo_a_context
+
+        tokens, groups, _ = x.shape
+        rows = layer.mxfp4_wo_a_group_rows
+        codes, scales, group_rows, indices = quantize_wo_a_context(x, mega_scale)
+        output = torch.empty((groups * tokens, rows), dtype=torch.bfloat16, device=x.device)
+        deep_gemm_wrapper.grouped_gemm_nt_f4f4bf16_nopad(
+            (codes, scales),
+            (layer.weight.t().view(groups, rows, -1), layer.mxfp4_wo_a_group_scale),
+            None,
+            output,
+            indices,
+            group_rows,
+        )
+        return output.view(groups, tokens, rows).transpose(0, 1)
+
     def apply_grouped_wo_a(self, layer, x: torch.Tensor) -> torch.Tensor:
         tokens, groups, width = x.shape
+        if x.dtype == torch.bfloat16 and self.can_batch_wo_a(layer, x):
+            return self.apply_batched_wo_a(layer, x)
         if groups == 1:
             return self.apply(layer, x.reshape(tokens, width).contiguous()).unsqueeze(1)
         rows = layer.mxfp4_wo_a_group_rows
@@ -590,14 +645,36 @@ class Mxfp4LinearMethod(LinearMethodBase):
     ):
         if bias is not None:
             bias = bias.to(torch.float32)
-        x_q, x_scale = downcast_to_mxfp4(x, axis=1)
+        if x.ndim == 3:
+            from sglang.srt.layers.quantization.ppu_wo_a_mxfp4 import quantize_wo_b_context
+
+            x_q, x_scale = quantize_wo_b_context(x)
+        else:
+            x_q, x_scale = downcast_to_mxfp4(x, axis=1)
 
         out = torch.empty(
             (x_q.shape[0], layer.weight.t().shape[0]),
             dtype=torch.bfloat16,
             device=x_q.device,
         )
-        gemm_nt_f4f4bf16(x_q, x_scale, layer.weight.t(), layer.weight_scale, bias, out)
+        tile = None
+        if self._use_ppu_wo_b_tile and tuple(x.shape[1:]) == (8, 1024) and bias is None:
+            tile = self._ppu_wo_b_tiles.get(x.shape[0])
+        if tile is not None:
+            from deep_gemm import SMEM_CONFIG_UNUSED
+
+            if not torch.compiler.is_compiling() and not Mxfp4LinearMethod._logged_ppu_wo_b_tile:
+                Mxfp4LinearMethod._logged_ppu_wo_b_tile = True
+                print(
+                    f"PPU wo_b uses FP4 tile {tile[:3]} at {x.shape[0]} rows",
+                    flush=True,
+                )
+            deep_gemm_wrapper.gemm_nt_f4f4bf16(
+                (x_q, x_scale), (layer.weight.t(), layer.weight_scale), None, out,
+                configs=(39, *tile, SMEM_CONFIG_UNUSED),
+            )
+        else:
+            gemm_nt_f4f4bf16(x_q, x_scale, layer.weight.t(), layer.weight_scale, bias, out)
         return out.to(x.dtype)
 
 
