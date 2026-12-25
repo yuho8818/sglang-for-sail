@@ -510,6 +510,15 @@ def forward_mega_moe(
         and mega_moe_mma_type(moe.experts) != SM80_INT8_MMA_TYPE
     )
 
+    shared_input = None
+    if (
+        fork_mega_moe
+        and not fused_shared
+        and forward_batch is not None
+        and forward_batch.forward_mode.is_target_verify()
+    ):
+        shared_input = _shared_mhc_mxfp4_input(moe, hidden_states)
+
     if fork_mega_moe:
         current_stream = torch.cuda.current_stream()
         moe.alt_stream.wait_stream(current_stream)
@@ -536,7 +545,9 @@ def forward_mega_moe(
             shared_output = moe._forward_shared_experts(hidden_states)
     else:
         shared_output = (
-            None if fused_shared else moe._forward_shared_experts(hidden_states)
+            None if fused_shared else moe._forward_shared_experts(
+                hidden_states, pre_quant_input=shared_input
+            )
         )
 
     use_ultra_ep = (
@@ -684,6 +695,45 @@ class MegaMoeFp4Input(NamedTuple):
 def _mega_moe_input_in_buffer(rows: torch.Tensor, buf, num_tokens: int) -> bool:
     tag = getattr(rows, MEGA_MOE_INPUT_TAG, None)
     return tag is not None and tag[0] is buf and tag[1] == num_tokens
+
+
+def _shared_mhc_mxfp4_input(moe, hidden_states):
+    rows = hidden_states.shape[0]
+    source = getattr(hidden_states, MEGA_MOE_INPUT_TAG, None)
+    gate_up = getattr(getattr(moe, "shared_experts", None), "gate_up_proj", None)
+    method = getattr(gate_up, "quant_method", None)
+    if (
+        rows != 512
+        or source is None
+        or source[1] != rows
+        or not getattr(method, "supports_shared_mhc_mxfp4", False)
+        or tuple(hidden_states.shape) != (rows, 5120)
+        or hidden_states.dtype != torch.bfloat16
+    ):
+        return None
+    buffer = source[0]
+    if buffer.x_sf.ndim != 4 or buffer.x.ndim != 2:
+        return None
+    codes = buffer.x[:rows]
+    scales = buffer.x_sf[0, 0, :rows]
+    if scales.dtype == torch.uint8 and tuple(scales.shape) == (rows, 160):
+        scales = scales.view(torch.uint16)
+    if (
+        codes.dtype != torch.uint8
+        or scales.dtype != torch.uint16
+        or tuple(codes.shape) != (rows, 2560)
+        or tuple(scales.shape) != (rows, 80)
+        or not (codes.is_contiguous() and scales.is_contiguous())
+    ):
+        return None
+    from sglang.srt.layers.quantization.ppu_shared_mxfp4_input import copy_shared_mxfp4
+
+    # The routed pre-dispatch can overwrite the symmetric buffer after fork.
+    # Stage a private operand while the previous layer still owns these rows.
+    if not method._reported_shared_mhc_mxfp4:
+        method._reported_shared_mhc_mxfp4 = True
+        print(f"Shared gate-up reuses MHC FP4 at {rows} rows", flush=True)
+    return copy_shared_mxfp4(codes, scales)
 
 
 def ppu_mega_moe_mxfp4_target(moe: DeepseekV2MoE, rows: int, device: torch.device):
