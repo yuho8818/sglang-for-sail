@@ -638,6 +638,39 @@ class Mxfp4LinearMethod(LinearMethodBase):
                 Parameter(preprocess_mxfp4_scales(scale.contiguous()), requires_grad=False)
                 for scale in weight_scale.split(group_rows)
             )
+            if (
+                _is_sail
+                and envs.SGLANG_OPT_PPU_MXFP4_PREFILL.get()
+                and groups == 8
+                and group_rows == 1024
+                and layer.weight.shape == (2048, 8192)
+                and layer.weight.t().is_contiguous()
+            ):
+                import deep_gemm
+
+                if callable(getattr(deep_gemm, "m_grouped_gemm_fp4_fp4_bf16_nt_masked", None)):
+                    layer.prefill_group_scale = torch.stack(
+                        [s.t().contiguous() for s in layer.mxfp4_wo_a_scales]
+                    ).transpose(1, 2)
+
+    def pack_prefill_wo(self, layer, data, scale):
+        import deep_gemm
+        from sglang.srt.layers.quantization.ppu_mxfp4_utils import (
+            fp8_tiled_to_grouped_mxfp4,
+            transpose_8group_to_mxfp4,
+        )
+
+        tokens = data.shape[0]
+        codes, scales = fp8_tiled_to_grouped_mxfp4(
+            data, scale, not envs.SGLANG_OPT_PPU_MXFP4_PREFILL_SKIP_BF16.get()
+        )
+        output = torch.empty((8, tokens, 1024), dtype=torch.bfloat16, device=data.device)
+        deep_gemm.m_grouped_gemm_fp4_fp4_bf16_nt_masked(
+            (codes, scales.transpose(1, 2)),
+            (layer.weight.t().view(8, 1024, 2048), layer.prefill_group_scale),
+            None, output, torch.full((8,), tokens, dtype=torch.int32, device=data.device), tokens,
+        )
+        return (*transpose_8group_to_mxfp4(output), torch.bfloat16)
 
     @staticmethod
     def can_batch_wo_a(layer, x: torch.Tensor) -> bool:
@@ -732,6 +765,16 @@ class Mxfp4LinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ):
+        if (
+            isinstance(x, tuple)
+            and len(x) == 3
+            and envs.SGLANG_OPT_PPU_MXFP4_PREFILL.get()
+            and self._use_ppu_wo_b_tile
+        ):
+            codes, scales, dtype = x
+            output = codes.new_empty((codes.shape[0], layer.weight.shape[1]), dtype=dtype)
+            gemm_nt_f4f4bf16(codes, scales, layer.weight.t(), layer.weight_scale, bias, output)
+            return output
         if self.supports_shared_mhc_mxfp4 and isinstance(x, tuple):
             from sglang.srt.layers.quantization.ppu_shared_mxfp4_input import SharedMxfp4Input
 

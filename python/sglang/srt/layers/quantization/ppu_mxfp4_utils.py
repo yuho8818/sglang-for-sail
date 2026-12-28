@@ -338,3 +338,204 @@ def downcast_to_mxfp4(
     out_quant_tensor = out_quant_tensor.transpose(axis, ndim - 1)
     out_scale = out_scale.transpose(axis, ndim - 1)
     return out_quant_tensor, out_scale
+
+
+
+@triton.jit
+def _fp8_tiled_to_grouped_mxfp4_fullrow_kernel(
+    o_fp8_ptr,
+    o_s_ptr,
+    codes_ptr,
+    scales_ptr,
+    T,
+    G: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+    BF16_ROUND: tl.constexpr,
+):
+    """FULLROW: full 4096-elem row, pack-before-permute, 1-cycle pow2 rcp."""
+    pid_t = tl.program_id(0).to(tl.int64)
+    group = tl.program_id(1).to(tl.int64)
+
+    rt = pid_t * BLOCK_T + tl.arange(0, BLOCK_T).to(tl.int64)
+    t_mask = rt < T
+    sc = tl.load(o_s_ptr + rt * G + group, mask=t_mask, other=0.0)
+
+    c_in = tl.arange(0, 4096).to(tl.int64)
+    src_offs = (rt[:, None] * G + group) * 4096 + c_in[None, :]
+    x_fp8 = tl.load(o_fp8_ptr + src_offs, mask=t_mask[:, None], other=0.0)
+
+    f32 = x_fp8.to(tl.float32) * sc[:, None]
+    if BF16_ROUND:
+        f32 = f32.to(tl.bfloat16).to(tl.float32)
+    f32 = tl.reshape(f32, [BLOCK_T, 16, 8, 32])
+
+    max_val = tl.maximum(tl.max(tl.abs(f32), axis=3, keep_dims=True), 1e-10)
+    exp_u32 = ((max_val / 6.0).to(tl.uint32, bitcast=True) + 0x007FFFFF) & 0x7F800000
+    quant_scale = ((254 << 23) - exp_u32).to(tl.float32, bitcast=True)
+    q_f32 = f32 * quant_scale
+
+    # Pack to u8 BEFORE permute (halves register pressure vs permuting fp32)
+    pairs = tl.reshape(q_f32, [BLOCK_T, 16, 8, 16, 2])
+    lo_f, hi_f = tl.split(pairs)
+    u8_packed = tl.inline_asm_elementwise(
+        """
+        {
+            .reg .b8 r;
+            cvt.rn.satfinite.e2m1x2.f32 r, $1, $2;
+            mov.b32 $0, {r, r, r, r};
+        }
+        """,
+        constraints="=r,f,f",
+        args=[hi_f, lo_f],
+        dtype=tl.uint8,
+        is_pure=True,
+        pack=1,
+    )
+    u8_out = tl.reshape(tl.permute(u8_packed, (0, 2, 1, 3)), [BLOCK_T, 2048])
+    c_out = tl.arange(0, 2048).to(tl.int64)
+    tl.store(
+        codes_ptr + (group * T + rt[:, None]) * 2048 + c_out[None, :],
+        u8_out,
+        mask=t_mask[:, None],
+    )
+
+    exp_p = tl.permute(tl.reshape(exp_u32, [BLOCK_T, 8, 2, 8]), (3, 1, 0, 2))
+    lo_e, hi_e = tl.split(exp_p)
+    scale_u16_t = tl.reshape(((lo_e >> 23) | ((hi_e >> 23) << 8)).to(tl.uint16), [64, BLOCK_T])
+    sp = tl.arange(0, 64).to(tl.int64)
+    tl.store(
+        scales_ptr + (group * 64 + sp[:, None]) * T + rt[None, :],
+        scale_u16_t,
+        mask=t_mask[None, :],
+    )
+
+
+def fp8_tiled_to_grouped_mxfp4(
+    o_fp8: torch.Tensor,
+    o_s: torch.Tensor,
+    bf16_round: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused FP8 tiled [T, G, 16x8x32] -> grouped MXFP4 codes [G, T, 2048] + scales [G, 64, T]."""
+    T, G, D = o_fp8.shape
+    assert D == 4096
+    codes = torch.empty((G, T, 2048), dtype=torch.uint8, device=o_fp8.device)
+    scales = torch.empty((G, 64, T), dtype=torch.uint16, device=o_fp8.device)
+    if T > 0:
+        o_s_2d = o_s.reshape(T, G)
+        _fp8_tiled_to_grouped_mxfp4_fullrow_kernel[(T, G)](
+            o_fp8,
+            o_s_2d,
+            codes,
+            scales,
+            T,
+            G=G,
+            BLOCK_T=1,
+            BF16_ROUND=bf16_round,
+            num_warps=1,
+        )
+    return codes, scales
+
+
+@triton.jit
+def _transpose_grouped_to_mxfp4_kernel(
+    in_ptr,
+    codes_ptr,
+    scales_ptr,
+    T,
+    G: tl.constexpr,
+    R: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+):
+    """Pack grouped BF16 output directly in the token-major wo_b layout."""
+    pid_t = tl.program_id(0).to(tl.int64)
+    pid_gc = tl.program_id(1).to(tl.int64)
+    CHUNKS_PER_G: tl.constexpr = R // BLOCK_C
+    c_blk = pid_gc % CHUNKS_PER_G
+    g = pid_gc // CHUNKS_PER_G
+
+    rt = pid_t * BLOCK_T + tl.arange(0, BLOCK_T).to(tl.int64)
+    t_mask = rt < T
+    c_off = c_blk * BLOCK_C
+    c = tl.arange(0, BLOCK_C).to(tl.int64)
+    x = tl.load(
+        in_ptr + (g * T + rt[:, None]) * R + (c_off + c[None, :]),
+        mask=t_mask[:, None],
+        other=0.0,
+    ).to(tl.float32)
+
+    N_SCALES: tl.constexpr = BLOCK_C // 32
+    N_PAIRS: tl.constexpr = BLOCK_C // 64
+    x2 = tl.reshape(x, [BLOCK_T, N_SCALES, 32])
+    max_val = tl.maximum(tl.max(tl.abs(x2), axis=2, keep_dims=True), 1e-10)
+    exp_u32 = ((max_val / 6.0).to(tl.uint32, bitcast=True) + 0x007FFFFF) & 0x7F800000
+    quant_scale = ((254 << 23) - exp_u32).to(tl.float32, bitcast=True)
+    q_f32 = x2 * quant_scale
+
+    exp_pairs = tl.reshape(exp_u32, [BLOCK_T, N_PAIRS, 2])
+    lo_e, hi_e = tl.split(exp_pairs)
+    scale_u16 = ((lo_e >> 23) | ((hi_e >> 23) << 8)).to(tl.uint16)
+    scale_u16_t = tl.trans(scale_u16)
+    p_idx = tl.arange(0, N_PAIRS).to(tl.int64)
+    sp_base = (g * R + c_off) // 64 + p_idx
+    tl.store(
+        scales_ptr + sp_base[:, None] * T + rt[None, :],
+        scale_u16_t,
+        mask=t_mask[None, :],
+    )
+
+    pairs = tl.reshape(q_f32, [BLOCK_T, BLOCK_C // 2, 2])
+    lo_f, hi_f = tl.split(pairs)
+    out_u8 = tl.inline_asm_elementwise(
+        """
+        {
+            .reg .b8 r;
+            cvt.rn.satfinite.e2m1x2.f32 r, $1, $2;
+            mov.b32 $0, {r, r, r, r};
+        }
+        """,
+        constraints="=r,f,f",
+        args=[hi_f, lo_f],
+        dtype=tl.uint8,
+        is_pure=True,
+        pack=1,
+    )
+    c_out = tl.arange(0, BLOCK_C // 2).to(tl.int64)
+    tl.store(
+        codes_ptr + rt[:, None] * (G * R // 2) + (g * R + c_off) // 2 + c_out[None, :],
+        out_u8,
+        mask=t_mask[:, None],
+    )
+
+
+def transpose_8group_to_mxfp4(
+    out_grouped: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused [G, T, R] bf16 -> transpose + MXFP4 codes [T, G*R//2] + scale [T, G*R//64] (stride 1, T)."""
+    G, T, R = out_grouped.shape
+    assert R % 64 == 0
+    codes = torch.empty((T, G * R // 2), dtype=torch.uint8, device=out_grouped.device)
+    scales = torch.empty((G * R // 64, T), dtype=torch.uint16, device=out_grouped.device)
+    if T > 0:
+        if R % 1024 == 0:
+            bc, bt, nw = 1024, 2, 1
+        elif R % 512 == 0:
+            bc, bt, nw = 512, 4, 1
+        elif R % 256 == 0:
+            bc, bt, nw = 256, 8, 1
+        elif R % 128 == 0:
+            bc, bt, nw = 128, 16, 2
+        else:
+            bc, bt, nw = 64, 32, 4
+        _transpose_grouped_to_mxfp4_kernel[(triton.cdiv(T, bt), G * (R // bc))](
+            out_grouped,
+            codes,
+            scales,
+            T,
+            G=G,
+            R=R,
+            BLOCK_T=bt,
+            BLOCK_C=bc,
+            num_warps=nw,
+        )
+    return codes, scales.t()

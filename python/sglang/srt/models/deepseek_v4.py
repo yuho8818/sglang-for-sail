@@ -321,6 +321,18 @@ def wo_a_fp8_gemm_enabled(quant_config: Optional[QuantizationConfig]) -> bool:
     """The fp8 wo_a absorb GEMM (DeepGEMM fp8_einsum, aiter mxscale) takes 128x128
     block scales, and on ROCm V4.1's 32x32 where _hip allows it; any other layout
     dequantizes wo_a to bf16 at load."""
+    if (
+        _is_sail
+        and envs.SGLANG_OPT_PPU_MXFP4_PREFILL.get()
+        and quant_config is not None
+        and quant_config.get_name() == "mxfp4"
+        and getattr(quant_config, "is_checkpoint_mxfp4_serialized", False)
+        and not any(
+            ("layers.0." in x and x.endswith(".wo_a"))
+            for x in (getattr(quant_config, "fp8_channelwise_layers", None) or ())
+        )
+    ):
+        return True
     if not _FP8_WO_A_GEMM:
         return False
     if _is_sail and quant_config is not None:
@@ -2254,6 +2266,27 @@ class MQALayer(MqaAttentionBase):
         o_fp8, o_s = data[:, :groups], scale[:, :groups]
         if self.mega_mxfp4_wo_a:
             method = self.wo_a.quant_method
+            if (
+                envs.SGLANG_OPT_PPU_MXFP4_PREFILL.get()
+                and out is None
+                and allow_mxfp8_output
+                and rows > 1024
+                and forward_batch.forward_mode.is_extend_without_speculative()
+                and not torch.cuda.is_current_stream_capturing()
+                and self.attn_tp_size == 1
+                and self.wo_b.input_is_parallel
+                and not self.wo_b.use_decode_attn_tp
+                and getattr(self.wo_b.quant_method, "_use_ppu_wo_b_tile", False)
+                and self.wo_b.bias is None
+                and hasattr(self.wo_a, "prefill_group_scale")
+                and o_fp8.shape == (rows, 8, 4096)
+                and o_fp8.dtype == torch.float8_e4m3fn
+                and o_fp8.is_contiguous()
+                and o_s.dtype == torch.float32
+                and o_s.numel() == rows * 8
+                and o_s.is_contiguous()
+            ):
+                return method.pack_prefill_wo(self.wo_a, o_fp8, o_s)
             if method.can_batch_wo_a(self.wo_a, o_fp8):
                 projected = method.apply_batched_wo_a(self.wo_a, o_fp8, o_s)
             else:

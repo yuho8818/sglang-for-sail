@@ -2309,6 +2309,8 @@ class Envs:
     SGLANG_EXPERIMENT_PPU_DSV41_FUSED_QKV_Q8 = EnvBool(False)
     # Auto-enable only on SAIL; requires vendor-supported SM80+ and MegaMHC API.
     SGLANG_OPT_DSV41_MEGA_MHC_PREFILL = EnvBool(_default_sail)
+    SGLANG_OPT_PPU_MXFP4_PREFILL = EnvBool(False)
+    SGLANG_OPT_PPU_MXFP4_PREFILL_SKIP_BF16 = EnvBool(False)
     # Also fuse the MegaMHC boundary in decode and target-verify batches (SAIL default).
     SGLANG_OPT_DSV41_MEGA_MHC_DECODE = EnvBool(_default_sail)
     # Experimental: quantize BF16 DSpark Draft context before fused Wv/O.
