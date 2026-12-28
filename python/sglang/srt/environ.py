@@ -1819,6 +1819,7 @@ class Envs:
     SGLANG_OPT_ULTRA_EP_PPU = EnvBool(True)
     SGLANG_OPT_ULTRA_EP_PPU_REDUNDANT_PER_RANK = EnvInt(2)
     SGLANG_OPT_ULTRA_EP_PPU_MIN_TOKENS_PER_RANK = EnvInt(1024)
+    SGLANG_OPT_MEGA_MOE_SHARED_DOWN_SMS = EnvInt(0)
 
     # ===================================================================
     # Top-k kernels
