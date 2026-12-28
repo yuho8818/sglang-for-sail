@@ -193,6 +193,28 @@ class DeepseekV41Compressor(nn.Module):
 
     def project(self, x: torch.Tensor) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         if self.compress_ratio == 1:
+            if (
+                is_sail()
+                and x.is_cuda
+                and x.ndim == 2
+                and x.shape[0] >= 2048
+                and x.dtype == torch.bfloat16
+                and not torch.is_grad_enabled()
+                and not torch.compiler.is_compiling()
+            ):
+                from sglang.srt.layers.quantization.unquant import (
+                    _PPU_BF16_DENSE_DEVICE_SM,
+                    _is_k_major_bf16_dense,
+                    _ppu_bf16_dense_enabled,
+                    _ppu_bf16_dense_linear,
+                )
+
+                if (
+                    _PPU_BF16_DENSE_DEVICE_SM == 89
+                    and _ppu_bf16_dense_enabled()
+                    and _is_k_major_bf16_dense(x, self.wkv.weight, self.wkv.bias)
+                ):
+                    return _ppu_bf16_dense_linear(x, self.wkv.weight), None
             return self.wkv(x), None
         if self.use_fused_gate:
             fused = self.project_fused(x)
