@@ -152,3 +152,133 @@ def engram_gather_peer(
             num_warps=4,
         )
     return out
+
+
+@triton.jit
+def _engram_gather_peer_fp8_24x256_kernel(
+    ids_ptr,
+    ids_stride,
+    q_ptr,
+    sf_out_ptr,
+    w_bias_ptr,
+    s_bias_ptr,
+    DIM: tl.constexpr,
+    BLK: tl.constexpr,
+    E8M0_ZERO: tl.constexpr,
+    STATIC_STARTS: tl.constexpr,
+):
+    tok = tl.program_id(0).to(tl.int64)
+    offs = tl.arange(0, DIM)
+    sf_cols = tl.arange(0, DIM // BLK)
+
+    # Chunk 0: cols 0..7
+    c0 = tl.arange(0, 8)
+    idx0 = tl.load(ids_ptr + tok * ids_stride + c0).to(tl.int64)
+    own0 = tl.zeros([8], dtype=tl.int32)
+    for r in tl.static_range(1, 8):
+        own0 += (idx0 >= STATIC_STARTS[r]).to(tl.int32)
+    wb0 = tl.load(w_bias_ptr + own0)[:, None]
+    p0 = tl.max_contiguous(
+        tl.multiple_of(wb0.to(tl.pointer_type(tl.uint8)) + idx0[:, None] * DIM + offs[None, :], (1, 16)),
+        (1, 16),
+    )
+    r0 = tl.load(p0, eviction_policy="evict_first")
+    v0 = r0.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+    sb0 = tl.load(s_bias_ptr + own0)[:, None].to(tl.pointer_type(tl.uint8))
+    sp0 = tl.max_contiguous(
+        tl.multiple_of(sb0 + idx0[:, None] * (DIM // BLK) + sf_cols[None, :], (1, 8)),
+        (1, 8),
+    )
+    e0 = tl.load(sp0, eviction_policy="evict_first").to(tl.int32)
+    sc0 = tl.where(e0 == 255, float("nan"), tl.where(e0 == 0, E8M0_ZERO, (e0 << 23).to(tl.float32, bitcast=True)))
+    o0 = tl.reshape(tl.reshape(v0, (8, DIM // BLK, BLK)) * sc0[:, :, None], (8, DIM))
+    o0 = tl.where(o0 == 0.0, 0.0, o0).to(tl.bfloat16)
+
+    # Chunk 1: cols 8..15
+    c1 = 8 + tl.arange(0, 8)
+    idx1 = tl.load(ids_ptr + tok * ids_stride + c1).to(tl.int64)
+    own1 = tl.zeros([8], dtype=tl.int32)
+    for r in tl.static_range(1, 8):
+        own1 += (idx1 >= STATIC_STARTS[r]).to(tl.int32)
+    wb1 = tl.load(w_bias_ptr + own1)[:, None]
+    p1 = tl.max_contiguous(
+        tl.multiple_of(wb1.to(tl.pointer_type(tl.uint8)) + idx1[:, None] * DIM + offs[None, :], (1, 16)),
+        (1, 16),
+    )
+    r1 = tl.load(p1, eviction_policy="evict_first")
+    v1 = r1.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+    sb1 = tl.load(s_bias_ptr + own1)[:, None].to(tl.pointer_type(tl.uint8))
+    sp1 = tl.max_contiguous(
+        tl.multiple_of(sb1 + idx1[:, None] * (DIM // BLK) + sf_cols[None, :], (1, 8)),
+        (1, 8),
+    )
+    e1 = tl.load(sp1, eviction_policy="evict_first").to(tl.int32)
+    sc1 = tl.where(e1 == 255, float("nan"), tl.where(e1 == 0, E8M0_ZERO, (e1 << 23).to(tl.float32, bitcast=True)))
+    o1 = tl.reshape(tl.reshape(v1, (8, DIM // BLK, BLK)) * sc1[:, :, None], (8, DIM))
+    o1 = tl.where(o1 == 0.0, 0.0, o1).to(tl.bfloat16)
+
+    # Chunk 2: cols 16..23
+    c2 = 16 + tl.arange(0, 8)
+    idx2 = tl.load(ids_ptr + tok * ids_stride + c2).to(tl.int64)
+    own2 = tl.zeros([8], dtype=tl.int32)
+    for r in tl.static_range(1, 8):
+        own2 += (idx2 >= STATIC_STARTS[r]).to(tl.int32)
+    wb2 = tl.load(w_bias_ptr + own2)[:, None]
+    p2 = tl.max_contiguous(
+        tl.multiple_of(wb2.to(tl.pointer_type(tl.uint8)) + idx2[:, None] * DIM + offs[None, :], (1, 16)),
+        (1, 16),
+    )
+    r2 = tl.load(p2, eviction_policy="evict_first")
+    v2 = r2.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+    sb2 = tl.load(s_bias_ptr + own2)[:, None].to(tl.pointer_type(tl.uint8))
+    sp2 = tl.max_contiguous(
+        tl.multiple_of(sb2 + idx2[:, None] * (DIM // BLK) + sf_cols[None, :], (1, 8)),
+        (1, 8),
+    )
+    e2 = tl.load(sp2, eviction_policy="evict_first").to(tl.int32)
+    sc2 = tl.where(e2 == 255, float("nan"), tl.where(e2 == 0, E8M0_ZERO, (e2 << 23).to(tl.float32, bitcast=True)))
+    o2 = tl.reshape(tl.reshape(v2, (8, DIM // BLK, BLK)) * sc2[:, :, None], (8, DIM))
+    o2 = tl.where(o2 == 0.0, 0.0, o2).to(tl.bfloat16)
+
+    f0, f1, f2 = o0.to(tl.float32), o1.to(tl.float32), o2.to(tl.float32)
+    amax = tl.maximum(
+        tl.max(tl.abs(f0)), tl.maximum(tl.max(tl.abs(f1)), tl.max(tl.abs(f2)))
+    )
+    scale = amax / 448.0
+    inv_scale = tl.where(scale == 0.0, 0.0, 1.0 / scale)
+
+    base_q = q_ptr + tok * (24 * DIM)
+    tl.store(base_q + c0[:, None] * DIM + offs[None, :], tl.clamp(f0 * inv_scale, -448.0, 448.0).to(tl.float8e4nv))
+    tl.store(base_q + c1[:, None] * DIM + offs[None, :], tl.clamp(f1 * inv_scale, -448.0, 448.0).to(tl.float8e4nv))
+    tl.store(base_q + c2[:, None] * DIM + offs[None, :], tl.clamp(f2 * inv_scale, -448.0, 448.0).to(tl.float8e4nv))
+    tl.store(sf_out_ptr + tok, scale)
+
+
+def engram_gather_peer_fp8(
+    ids: torch.Tensor,
+    w_bias: torch.Tensor,
+    s_bias: torch.Tensor,
+    static_starts,
+    dim: int = 256,
+    block_size: int = 32,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m, n_cols = ids.shape
+    assert n_cols == 24 and dim == 256 and block_size == 32
+    q = torch.empty((m, n_cols * dim), dtype=torch.float8_e4m3fn, device=ids.device)
+    sf = torch.empty((m, 1), dtype=torch.float32, device=ids.device)
+    if m == 0:
+        return q, sf
+    _engram_gather_peer_fp8_24x256_kernel[(m,)](
+        ids,
+        ids.stride(0),
+        q,
+        sf,
+        w_bias,
+        s_bias,
+        DIM=dim,
+        BLK=block_size,
+        E8M0_ZERO=_E8M0_ZERO,
+        STATIC_STARTS=static_starts,
+        num_warps=4,
+    )
+    return q, sf

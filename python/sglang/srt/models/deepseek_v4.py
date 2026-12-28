@@ -5483,12 +5483,11 @@ class DeepseekV4Model(nn.Module):
                     eng_prefetch_stream.wait_stream(torch.cuda.current_stream())
                     # Hash IDs and the table are ready before the next residual.
                     with torch.cuda.stream(eng_prefetch_stream):
-                        rows = later.embed_rows(
-                            hash_ids[:, later.layer_hash_index],
-                            forward_batch,
-                            cp_all_tokens=False,
-                        )
-                        eng_later_kv = later.project_lookahead_wkv(rows.flatten(-2))
+                        later_ids = hash_ids[:, later.layer_hash_index]
+                        eng_later_kv = later.peer_fp8_wkv(later_ids, forward_batch)
+                        if eng_later_kv is None:
+                            rows = later.embed_rows(later_ids, forward_batch, cp_all_tokens=False)
+                            eng_later_kv = later.project_lookahead_wkv(rows.flatten(-2))
                 state = state.with_residual(hidden_states)
                 if _is_cuda:
                     hidden_states = residual_batch.set_written(state, forward_batch)

@@ -2291,6 +2291,7 @@ class Envs:
     # (engram_staging.py); pays off for large prefill batches.
     SGLANG_OPT_DSV41_ENGRAM_HOST_STAGING = EnvBool(False)
     SGLANG_OPT_PPU_ENGRAM_WKV_BF16 = EnvBool(False)
+    SGLANG_OPT_PPU_ENGRAM_PEER_FP8_WKV = EnvBool(False)
     SGLANG_OPT_PPU_DSV41_SECOND_ENGRAM_POST_GATE = EnvBool(False)
     SGLANG_EXPERIMENT_PPU_DSV41_ENGRAM_WKV_LOOKAHEAD = EnvBool(True)
     SGLANG_OPT_PPU_DSV41_LARGE_BF16_LM_HEAD = EnvBool(False)
