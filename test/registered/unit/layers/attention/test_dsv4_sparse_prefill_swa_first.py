@@ -47,7 +47,10 @@ def _check_cache_swa_first(swa_first):
     with patch.object(utils, "combine_topk_swa_indices", side_effect=fake_combine):
         cache = _build_small_cache(swa_first=swa_first)
         assert cache.swa_first is swa_first
-        assert calls and calls[0]["swa_first"] is swa_first
+        assert not calls
+        cache.ensure_c0()
+        cache.ensure_c0()
+        assert len(calls) == 1 and calls[0]["swa_first"] is swa_first
         raw_indices = torch.arange(4 * 8, dtype=torch.int32).view(4, 8) % 132
         cache.ensure_compressed(2, torch.zeros((4, 1), dtype=torch.int32), 256)
         cache.combine_compressed(2, raw_indices)

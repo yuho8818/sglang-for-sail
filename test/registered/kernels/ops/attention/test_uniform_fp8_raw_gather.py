@@ -242,7 +242,7 @@ def test_paged_compaction_unpadded():
         - torch.arange(width, device="cuda")
     )
     assert torch.equal(packed.swa_indices[live], expected[live])
-    assert torch.equal(plain.c0_combined_lens, packed.c0_combined_lens)
+    assert torch.equal(plain.ensure_c0()[1], packed.ensure_c0()[1])
 
 
 @pytest.mark.skipif(not torch.cuda.is_available() or not is_sail(), reason="SAIL only")
