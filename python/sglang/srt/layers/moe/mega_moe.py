@@ -802,6 +802,21 @@ def mega_moe_input_target(
     )
 
 
+def _fp4_verify_batch_size(forward_batch, num_tokens: int) -> int:
+    # Use the common captured tier, never a rank-local live request count.
+    # Prefill and draft graphs can have the same number of rows.
+    if (
+        _is_sail
+        and get_is_capture_mode()
+        and forward_batch is not None
+        and forward_batch.forward_mode.is_target_verify()
+        and forward_batch.batch_size in (16, 32)
+        and num_tokens == 4 * forward_batch.batch_size
+    ):
+        return forward_batch.batch_size
+    return 0
+
+
 def _run_mega_routed(
     moe: DeepseekV2MoE,
     hidden_states: torch.Tensor,
@@ -901,6 +916,7 @@ def _run_mega_routed(
         eplb_load_row=eplb_load_row,
         use_ultra_ep=use_ultra_ep,
         staged_shared=staged_shared,
+        verify_batch_size=_fp4_verify_batch_size(forward_batch, num_tokens),
     )
 
 
@@ -946,6 +962,7 @@ def run_mega_routed_experts(
     eplb_load_row: Optional[torch.Tensor] = None,
     use_ultra_ep: bool = False,
     staged_shared=None,
+    verify_batch_size: int = 0,
 ) -> torch.Tensor:
     # Rows are this rank's tokens; the returned rows are fully combined.
     import deep_gemm
@@ -1227,6 +1244,14 @@ def run_mega_routed_experts(
         kernel_kwargs.update(preparation.kernel_kwargs)
     with _configure_mega_moe_deep_gemm_num_sms(deep_gemm):
         if _is_sail:
+            if (
+                verify_batch_size
+                and mma_type == "mxf4xmxf4"
+                and not use_ultra_ep
+                and staged_shared is None
+                and buf.group.size() == 64
+            ):
+                kernel_kwargs["verify_batch_size"] = verify_batch_size
             kernel_name = {
                 "mxf4xmxf4": "fp4_fp4_mega_moe",
                 "fp8xmxfp4": "fp8_fp4_mega_moe",
