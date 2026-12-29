@@ -166,7 +166,7 @@ from sglang.srt.model_executor.forward_context import (
     get_attn_backend,
     get_token_to_kv_pool,
 )
-from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.model_executor.model_interfaces import (
     CPBoundedTailLogits,
     CPLogitsInputs,
@@ -2287,6 +2287,43 @@ class MQALayer(MqaAttentionBase):
                 and o_s.is_contiguous()
             ):
                 return method.pack_prefill_wo(self.wo_a, o_fp8, o_s)
+            if (
+                rows == 1
+                and envs.SGLANG_OPT_PPU_MXFP4_PREFILL_SINGLE_WO_A.get()
+                and envs.SGLANG_OPT_PPU_MXFP4_PREFILL.get()
+                and not envs.SGLANG_OPT_PPU_MXFP4_PREFILL_SKIP_BF16.get()
+                and allow_mxfp8_output
+                and out is None
+                and 20 <= self.layer_id < 40
+                and forward_batch.forward_mode == ForwardMode.EXTEND
+                and forward_batch.extend_seq_lens_cpu == [2048]
+                and forward_batch.global_late_layer_num_tokens_cpu == [1] * 8
+                and not is_cp_active(forward_batch)
+                and not is_in_breakable_cuda_graph()
+                and not torch.cuda.is_current_stream_capturing()
+                and self.attn_tp_size == 1
+                and self.n_local_groups == 8
+                and o_fp8.dtype == torch.float8_e4m3fn
+                and o_fp8.shape == (1, 8, 4096)
+                and o_fp8.is_contiguous()
+                and o_fp8.is_cuda
+                and o_s.dtype == torch.float32
+                and o_s.numel() == 8
+                and o_s.is_contiguous()
+                and o_s.device == o_fp8.device
+                and getattr(self.wo_a, "mxfp4_wo_a_group_rows", None) == 1024
+                and getattr(self.wo_a, "mxfp4_wo_a_group_scale", None) is not None
+                and self.wo_a.weight.shape == (2048, 8192)
+                and self.wo_a.weight.t().is_contiguous()
+                and self.wo_a.weight.device == o_fp8.device
+            ):
+                # Each of the eight groups sees 32 copies of one valid row.
+                # A zero-stride view avoids copying or consuming any padding data.
+                expanded = o_fp8.expand(32, -1, -1)
+                expanded_scale = o_s.reshape(1, 8).expand(32, -1)
+                block = method.apply_batched_wo_a(self.wo_a, expanded, expanded_scale)
+                projected = block[0].contiguous().unsqueeze(1).transpose(0, 1)
+                return projected
             if method.can_batch_wo_a(self.wo_a, o_fp8):
                 projected = method.apply_batched_wo_a(self.wo_a, o_fp8, o_s)
             else:
