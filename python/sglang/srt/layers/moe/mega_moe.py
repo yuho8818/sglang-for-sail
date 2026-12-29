@@ -450,7 +450,6 @@ def _shared_schedule(moe, forward_batch):
         return None
     if moe.layer_id >= max(sources):
         return "tail" if all(0 < n <= 2048 for n in counts) else None
-    # Small front batches can overlap the entire shared branch.
     if all(0 < n <= 560 for n in counts):
         return "tail"
     if not all(0 < n <= 4096 for n in counts):
@@ -463,6 +462,16 @@ def _shared_schedule(moe, forward_batch):
         and torch.cuda.get_device_properties("cuda").multi_processor_count == 39
         and _mega_moe_max_num_sms() in (None, 39)
     ):
+        if (
+            getattr(forward_batch, "is_uniform_4k_extend", False) is True
+            and all(n == 4096 for n in counts)
+            and getattr(forward_batch, "tbo_split_seq_index", None) is None
+            and moe.layer_id < 20
+            and envs.SGLANG_OPT_PPU_MXFP4_PREFILL_SHARED.get()
+            and envs.SGLANG_OPT_PPU_MXFP4_PREFILL.get()
+            and not envs.SGLANG_OPT_PPU_MXFP4_PREFILL_SKIP_BF16.get()
+        ):
+            return "reduce"
         return "front"
     return None
 
@@ -473,12 +482,19 @@ def _run_staged_prefill(phase, launch, shared, hidden_states):
     try:
         phase(7, 0)
         launch()
+        reduce_only = getattr(shared, "reduce_only", False)
+        if reduce_only:
+            # Reserve the full device for routed L2. Run the replicated
+            # shared MLP in parallel with just the reduction (phase 4).
+            phase(8, 39)
+            launch()
         side.wait_stream(main)
         with torch.cuda.stream(side):
             hidden_states.record_stream(side)
             shared()
-        phase(8, 29)
-        launch()
+        if not reduce_only:
+            phase(8, 29)
+            launch()
         phase(4, 0)
         launch()
     finally:
@@ -570,12 +586,32 @@ def forward_mega_moe(
     shared_stream = None
     schedule = None if fork_mega_moe else _shared_schedule(moe, forward_batch)
     staged_shared = None
-    if schedule == "front":
+    if schedule in ("front", "reduce"):
         shared_output = None
+
+        operand = None
+        # Save a private snapshot before the routed dispatch can reuse the buffer.
+        if schedule == "reduce" and num_tokens == 4096:
+            operand = _shared_mhc_mxfp4_input(moe, hidden_states, prefill=True)
 
         def staged_shared():
             nonlocal shared_output
-            shared_output = moe._forward_shared_experts(hidden_states, gate_up_sms=10)
+            if operand is not None:
+                stream = torch.cuda.current_stream(hidden_states.device)
+                for tensor in operand:
+                    tensor.record_stream(stream)
+                shared_output = _try_shared_mxfp4_prefill(
+                    moe, forward_batch, hidden_states, operand
+                )
+                if shared_output is not None:
+                    return
+            shared_output = moe._forward_shared_experts(
+                hidden_states,
+                gate_up_sms=10 if schedule == "front" else None,
+                pre_quant_input=operand,
+            )
+
+        staged_shared.reduce_only = schedule == "reduce"
 
     elif schedule == "tail":
         current_stream = torch.cuda.current_stream(hidden_states.device)
@@ -607,7 +643,7 @@ def forward_mega_moe(
             prepared_gate=prepared_gate,
         )
 
-    if schedule == "front":
+    if schedule in ("front", "reduce"):
         if shared_output is None:
             # A different backend may have returned before the staged launch.
             shared_output = moe._forward_shared_experts(hidden_states)
@@ -733,14 +769,107 @@ def _mega_moe_input_in_buffer(rows: torch.Tensor, buf, num_tokens: int) -> bool:
     return tag is not None and tag[0] is buf and tag[1] == num_tokens
 
 
-def _shared_mhc_mxfp4_input(moe, hidden_states, direct_buffer=None):
+def _valid_mxfp4_matrix(tensor, dtype, rows, cols, device, *, transposed=False):
+    return (
+        isinstance(tensor, torch.Tensor)
+        and tensor.dtype == dtype
+        and tensor.device == device
+        and tuple(tensor.shape) == (rows, cols)
+        and tensor.stride() == ((1, rows) if transposed else (cols, 1))
+        and tensor.data_ptr() % 16 == 0
+    )
+
+
+def _try_shared_mxfp4_prefill(moe, batch, hidden, operand):
+    # Called only by the existing staged reduce callback, after record_stream.
+    # The only local choice is which implementation of the replicated MLP to run.
+    if torch.is_grad_enabled() or not batch.forward_mode.is_extend_without_speculative():
+        return None
+    m = getattr(moe, "shared_experts", None)
+    up, down = getattr(m, "gate_up_proj", None), getattr(m, "down_proj", None)
+    dev = hidden.device
+    check = _valid_mxfp4_matrix
+    if not (
+        type(m).__name__ == "DeepseekV2MLP"
+        and type(up).__name__ == "MergedColumnParallelLinear"
+        and type(down).__name__ == "RowParallelLinear"
+        and type(m.act_fn).__name__ == "SiluAndMul"
+        and m.swiglu_limit == 10.0
+        and not m.use_fused_clamp_act_mul
+        and up.tp_group is None
+        and down.tp_group is None
+        and up.parallel_group == down.parallel_group == "replicated"
+        and not up.gather_output
+        and not down.reduce_results
+        and not down.use_dp_attention_reduce
+        and not down.use_decode_attn_tp
+        and down.input_is_parallel
+        and up.bias is None
+        and down.bias is None
+        and type(up.quant_method).__name__
+        == type(down.quant_method).__name__
+        == "Mxfp4LinearMethod"
+        and up.quant_method.supports_shared_mhc_mxfp4
+        and not any(
+            module._forward_hooks or module._forward_pre_hooks
+            for module in (m, up, down, m.act_fn)
+        )
+        and not torch.nn.modules.module._global_forward_hooks
+        and not torch.nn.modules.module._global_forward_pre_hooks
+        and hidden.is_cuda
+        and hidden.dtype == torch.bfloat16
+        and tuple(hidden.shape) == (4096, 5120)
+        and type(operand).__name__ == "SharedMxfp4Input"
+        and check(operand.codes, torch.uint8, 4096, 2560, dev)
+        and check(operand.scales, torch.uint16, 4096, 80, dev, transposed=True)
+        and check(up.weight, torch.uint8, 2560, 4608, dev, transposed=True)
+        and check(up.weight_scale, torch.uint16, 4608, 80, dev, transposed=True)
+        and check(down.weight, torch.uint8, 1152, 5120, dev, transposed=True)
+        and check(down.weight_scale, torch.uint16, 5120, 36, dev, transposed=True)
+    ):
+        return None
+
+    from sglang.kernels.ops.activation.silu_mul_quant import (
+        silu_and_mul_post_quant_mxfp4_bf16_rne,
+    )
+    from sglang.srt.layers.quantization.mxfp4 import gemm_nt_f4f4bf16
+
+    # Same BF16 GateUp GEMM as the stock SharedMxfp4Input dispatch.
+    gate_up = torch.empty((4096, 4608), dtype=torch.bfloat16, device=dev)
+    gemm_nt_f4f4bf16(
+        operand.codes, operand.scales, up.weight.t(), up.weight_scale, None, gate_up
+    )
+    result = silu_and_mul_post_quant_mxfp4_bf16_rne(gate_up, m.swiglu_limit)
+    if not (
+        isinstance(result, tuple)
+        and len(result) == 2
+        and check(result[0], torch.uint8, 4096, 1152, dev)
+        and check(result[1], torch.uint16, 4096, 36, dev, transposed=True)
+    ):
+        return None
+    codes, scales = result
+    out = torch.empty((4096, 5120), dtype=torch.bfloat16, device=dev)
+    gemm_nt_f4f4bf16(codes, scales, down.weight.t(), down.weight_scale, None, out)
+    if not getattr(moe, "_reported_shared_mxfp4_prefill", False):
+        moe._reported_shared_mxfp4_prefill = True
+        logger.info(
+            "Shared MXFP4 Prefill with BF16 rounding: rank=%d layer=%d rows=4096",
+            get_parallel().moe_ep_group.device_group.rank(),
+            moe.layer_id,
+        )
+    return out
+
+
+def _shared_mhc_mxfp4_input(moe, hidden_states, direct_buffer=None, *, prefill=False):
     rows = hidden_states.shape[0]
     source = getattr(hidden_states, MEGA_MOE_INPUT_TAG, None)
     gate_up = getattr(getattr(moe, "shared_experts", None), "gate_up_proj", None)
     method = getattr(gate_up, "quant_method", None)
     if (
-        rows != (512 if direct_buffer is None else 256)
+        (prefill and (rows != 4096 or direct_buffer is not None))
+        or (not prefill and rows != (512 if direct_buffer is None else 256))
         or source is None
+        or source[0] is None
         or source[1] != rows
         or (direct_buffer is not None and source[0] is not direct_buffer)
         or not getattr(method, "supports_shared_mhc_mxfp4", False)
@@ -773,7 +902,7 @@ def _shared_mhc_mxfp4_input(moe, hidden_states, direct_buffer=None):
 
     # The routed pre-dispatch can overwrite the symmetric buffer after fork.
     # Stage a private operand while the previous layer still owns these rows.
-    if not method._reported_shared_mhc_mxfp4:
+    if not prefill and not method._reported_shared_mhc_mxfp4:
         method._reported_shared_mhc_mxfp4 = True
         print(f"Shared gate-up reuses MHC FP4 at {rows} rows", flush=True)
     return copy_shared_mxfp4(codes, scales)

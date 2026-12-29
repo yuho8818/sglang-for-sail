@@ -61,7 +61,7 @@ pack_4xe2m1x2(float q0, float q1, float q2, float q3, float q4, float q5, float 
   return packed;
 }
 
-template <bool kApplySwigluLimit>
+template <bool kApplySwigluLimit, bool kRoundProductToBF16 = false>
 __device__ __forceinline__ __nv_bfloat162
 silu_and_mul(__nv_bfloat162 gate, __nv_bfloat162 up, float swiglu_limit, float* fp32_prod = nullptr) {
   if constexpr (kApplySwigluLimit) {
@@ -81,8 +81,14 @@ silu_and_mul(__nv_bfloat162 gate, __nv_bfloat162 up, float swiglu_limit, float* 
     const float p0 = u0 * silu0;
     const float p1 = u1 * silu1;
     if (fp32_prod) {
-      fp32_prod[0] = p0;
-      fp32_prod[1] = p1;
+      if constexpr (kRoundProductToBF16) {
+        // Match the BF16 activation boundary before both absmax and MXFP4 packing.
+        fp32_prod[0] = __bfloat162float(__float2bfloat16_rn(p0));
+        fp32_prod[1] = __bfloat162float(__float2bfloat16_rn(p1));
+      } else {
+        fp32_prod[0] = p0;
+        fp32_prod[1] = p1;
+      }
     }
     return __floats2bfloat162_rn(p0, p1);
   }
@@ -125,7 +131,7 @@ __device__ __forceinline__ void cp_async_wait_group() {
   asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
 }
 
-template <int kBlockN, bool kApplySwigluLimit, bool kIsFullBlock, bool kUseValidPrefix>
+template <int kBlockN, bool kApplySwigluLimit, bool kIsFullBlock, bool kUseValidPrefix, bool kRoundProductToBF16>
 __global__ __launch_bounds__(kBlockN / kElemPerThread) void silu_and_mul_post_quant_mxfp4_kernel(
     const SiluMulMxfp4Params2D __grid_constant__ params) {
   constexpr int kThreadsPerBlock = kBlockN / kElemPerThread;
@@ -230,7 +236,8 @@ __global__ __launch_bounds__(kBlockN / kElemPerThread) void silu_and_mul_post_qu
       local_absmax = 0.0f;
 #pragma unroll
       for (int i = 0; i < kPairsPerThread; ++i) {
-        prod_pairs[i] = silu_and_mul<kApplySwigluLimit>(gate_pairs[i], up_pairs[i], params.swiglu_limit, fp32_prods[i]);
+        prod_pairs[i] = silu_and_mul<kApplySwigluLimit, kRoundProductToBF16>(
+            gate_pairs[i], up_pairs[i], params.swiglu_limit, fp32_prods[i]);
         local_absmax = fmaxf(local_absmax, fmaxf(fabsf(fp32_prods[i][0]), fabsf(fp32_prods[i][1])));
       }
     } else {
@@ -341,7 +348,7 @@ __global__ __launch_bounds__(kBlockN / kElemPerThread) void silu_and_mul_post_qu
   }
 }
 
-template <int kBlockN, bool kApplySwigluLimit, bool kUseValidPrefix>
+template <int kBlockN, bool kApplySwigluLimit, bool kUseValidPrefix, bool kRoundProductToBF16 = false>
 struct SiluMulMxfp4TP {
   static void
   run(const tvm::ffi::TensorView input,
@@ -350,6 +357,17 @@ struct SiluMulMxfp4TP {
       double swiglu_limit,
       const tvm::ffi::Optional<tvm::ffi::TensorView> row_experts) {
     using namespace host;
+
+    if constexpr (kRoundProductToBF16) {
+      static_assert(kApplySwigluLimit && !kUseValidPrefix && kBlockN == 256);
+      auto dev = SymbolicDevice{};
+      dev.set_options<kDLCUDA>();
+      TensorMatcher({4096, 4608}).with_dtype<bf16_t>().with_device(dev).verify(input);
+      TensorMatcher({4096, 1152}).with_dtype<uint8_t>().with_device(dev).verify(output);
+      TensorMatcher({36, 4096}).with_dtype<uint16_t>().with_device(dev).verify(output_scale);
+      RuntimeCheck(swiglu_limit == 10.0, "BF16 RNE requires swiglu_limit=10");
+      RuntimeCheck(reinterpret_cast<uintptr_t>(input.data_ptr()) % 16 == 0, "expected 16-byte aligned input");
+    }
 
     const int64_t num_tokens = input.size(0);
     const int64_t two_H = input.size(1);
@@ -396,10 +414,12 @@ struct SiluMulMxfp4TP {
     auto device = input.device();
     if (N == N_padded) {
       LaunchKernel(grid, threads, device)(
-          silu_and_mul_post_quant_mxfp4_kernel<kBlockN, kApplySwigluLimit, true, kUseValidPrefix>, params);
+          silu_and_mul_post_quant_mxfp4_kernel<kBlockN, kApplySwigluLimit, true, kUseValidPrefix, kRoundProductToBF16>,
+          params);
     } else {
       LaunchKernel(grid, threads, device)(
-          silu_and_mul_post_quant_mxfp4_kernel<kBlockN, kApplySwigluLimit, false, kUseValidPrefix>, params);
+          silu_and_mul_post_quant_mxfp4_kernel<kBlockN, kApplySwigluLimit, false, kUseValidPrefix, kRoundProductToBF16>,
+          params);
     }
   }
 };
