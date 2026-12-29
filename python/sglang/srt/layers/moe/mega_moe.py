@@ -450,7 +450,10 @@ def _shared_schedule(moe, forward_batch):
         return None
     if moe.layer_id >= max(sources):
         return "tail" if all(0 < n <= 2048 for n in counts) else None
-    if not all(n == 4096 for n in counts):
+    # Small front batches can overlap the entire shared branch.
+    if all(0 < n <= 560 for n in counts):
+        return "tail"
+    if not all(0 < n <= 4096 for n in counts):
         return None
     import deep_gemm
 
