@@ -2314,6 +2314,7 @@ class Envs:
     SGLANG_OPT_PPU_MXFP4_PREFILL = EnvBool(False)
     SGLANG_OPT_PPU_MXFP4_PREFILL_SKIP_BF16 = EnvBool(False)
     SGLANG_OPT_PPU_MXFP4_PREFILL_SHARED = EnvBool(False)
+    SGLANG_OPT_PPU_MXFP4_PREFILL_SHARED_INPUT_2K = EnvBool(False)
     # Also fuse the MegaMHC boundary in decode and target-verify batches (SAIL default).
     SGLANG_OPT_DSV41_MEGA_MHC_DECODE = EnvBool(_default_sail)
     # Experimental: quantize BF16 DSpark Draft context before fused Wv/O.

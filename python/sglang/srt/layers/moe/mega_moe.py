@@ -606,6 +606,20 @@ def forward_mega_moe(
         # Save a private snapshot before the routed dispatch can reuse the buffer.
         if schedule == "reduce" and num_tokens == 4096:
             operand = _shared_mhc_mxfp4_input(moe, hidden_states, prefill=True)
+        elif (
+            schedule == "front"
+            and num_tokens == 2048
+            and moe.layer_id < 20
+            and getattr(forward_batch, "is_uniform_2k_extend", False) is True
+            and getattr(forward_batch, "tbo_split_seq_index", None) is None
+            and list(forward_batch.global_num_tokens_cpu) == [2048] * 8
+            and envs.SGLANG_OPT_PPU_MXFP4_PREFILL_SHARED_INPUT_2K.get()
+            and envs.SGLANG_OPT_PPU_MXFP4_PREFILL_SHARED.get()
+            and envs.SGLANG_OPT_PPU_MXFP4_PREFILL.get()
+            and not envs.SGLANG_OPT_PPU_MXFP4_PREFILL_SKIP_BF16.get()
+            and envs.SGLANG_OPT_DSV41_MEGA_MHC_ROUTED_MXFP4.get()
+        ):
+            operand = _snapshot_shared_input_2k(moe, forward_batch, hidden_states)
 
         def staged_shared():
             nonlocal shared_output
@@ -613,16 +627,28 @@ def forward_mega_moe(
                 stream = torch.cuda.current_stream(hidden_states.device)
                 for tensor in operand:
                     tensor.record_stream(stream)
-                shared_output = _try_shared_mxfp4_prefill(
-                    moe, forward_batch, hidden_states, operand
-                )
-                if shared_output is not None:
-                    return
+                if schedule == "reduce":
+                    shared_output = _try_shared_mxfp4_prefill(
+                        moe, forward_batch, hidden_states, operand
+                    )
+                    if shared_output is not None:
+                        return
             shared_output = moe._forward_shared_experts(
                 hidden_states,
                 gate_up_sms=10 if schedule == "front" else None,
                 pre_quant_input=operand,
             )
+            if schedule == "front" and operand is not None:
+                last = int(forward_batch.contains_last_prefill_chunk)
+                marker = "_reported_front2k_final" if last else "_reported_front2k_mid"
+                if not getattr(moe, marker, False):
+                    logger.info(
+                        "C2_REUSE rank=%d layer=%d rows=2048 last=%d",
+                        get_parallel().moe_ep_group.device_group.rank(),
+                        moe.layer_id,
+                        last,
+                    )
+                    setattr(moe, marker, True)
 
         staged_shared.reduce_only = schedule == "reduce"
 
@@ -876,6 +902,67 @@ def _try_shared_mxfp4_prefill(moe, batch, hidden, operand):
             moe.layer_id,
         )
     return out
+
+
+def _snapshot_shared_input_2k(moe, batch, hidden):
+    from sglang.srt.model_executor.forward_mode import ForwardMode
+
+    # Front uses a separate stream after the routed dispatch. Never pass it
+    # views into the symmetric buffer which the dispatch may already overwrite.
+    source = getattr(hidden, MEGA_MOE_INPUT_TAG, None)
+    mlp = getattr(moe, "shared_experts", None)
+    up = getattr(mlp, "gate_up_proj", None)
+    method = getattr(up, "quant_method", None)
+    dev = hidden.device
+    check = _valid_mxfp4_matrix
+    if not (
+        batch.forward_mode == ForwardMode.EXTEND
+        and not torch.is_grad_enabled()
+        and hidden.is_cuda
+        and check(hidden, torch.bfloat16, 2048, 5120, dev)
+        and isinstance(source, tuple)
+        and len(source) == 2
+        and source[1] == 2048
+        and getattr(hidden, PPU_MHC_ROUTED_MXFP4_TAG, None) is None
+        and getattr(hidden, "_ppu_mhc_shared_token_fp8", None) is None
+        and type(mlp).__name__ == "DeepseekV2MLP"
+        and type(up).__name__ == "MergedColumnParallelLinear"
+        and type(method).__name__ == "Mxfp4LinearMethod"
+        and method.supports_shared_mhc_mxfp4
+        and up.tp_group is None
+        and up.parallel_group == "replicated"
+        and not up.gather_output
+        and up.bias is None
+        and check(up.weight, torch.uint8, 2560, 4608, dev, transposed=True)
+        and check(up.weight_scale, torch.uint16, 4608, 80, dev, transposed=True)
+        and not any(
+            m._forward_hooks or m._forward_pre_hooks for m in (mlp, up)
+        )
+        and not torch.nn.modules.module._global_forward_hooks
+        and not torch.nn.modules.module._global_forward_pre_hooks
+    ):
+        return None
+    buf = source[0]
+    if (
+        getattr(buf, "num_max_tokens_per_rank", 0) < 2048
+        or not isinstance(getattr(buf, "x", None), torch.Tensor)
+        or not isinstance(getattr(buf, "x_sf", None), torch.Tensor)
+        or buf.x.ndim != 2
+        or buf.x_sf.ndim != 4
+        or min(buf.x_sf.shape[:2]) == 0
+    ):
+        return None
+    codes, scales = buf.x[:2048], buf.x_sf[0, 0, :2048]
+    if check(scales, torch.uint8, 2048, 160, dev):
+        scales = scales.view(torch.uint16)
+    if not (
+        check(codes, torch.uint8, 2048, 2560, dev)
+        and check(scales, torch.uint16, 2048, 80, dev)
+    ):
+        return None
+    from sglang.srt.layers.quantization.ppu_shared_guard import guarded_shared_mxfp4
+
+    return guarded_shared_mxfp4(hidden, codes, scales)
 
 
 def _shared_mhc_mxfp4_input(moe, hidden_states, direct_buffer=None, *, prefill=False):

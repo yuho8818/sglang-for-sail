@@ -729,6 +729,13 @@ def prepare_mlp_sync_batch_raw(
     if batch_to_gather is not None:
         # Use the existing unpadded, rank-identical MLP sync vote. A local
         # EXTEND can coexist with a decode or an idle peer after DP padding.
+        batch_to_gather.is_uniform_2k_extend = (
+            metadata_ready
+            and mlp_sync_info.global_num_tokens == [2048] * 8
+            and envs.SGLANG_OPT_PPU_MXFP4_PREFILL_SHARED_INPUT_2K.get()
+            and envs.SGLANG_OPT_PPU_MXFP4_PREFILL_SHARED.get()
+            and mlp_sync_info.tp0_info_cpu[:, 5].tolist() == [ForwardMode.EXTEND.value] * 8
+        )
         batch_to_gather.is_uniform_4k_extend = (
             metadata_ready
             and envs.SGLANG_OPT_PPU_MXFP4_PREFILL_SHARED.get()

@@ -2114,6 +2114,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     recv_skipper_forward_mode: Optional[ForwardMode] = None
     is_uniform_4k_extend: bool = False
     uniform_mxfp4_extend_rows: int = 0
+    is_uniform_2k_extend: bool = False
     spec_verify_tier_num_tokens: int = -1
 
     # For processing logprobs
