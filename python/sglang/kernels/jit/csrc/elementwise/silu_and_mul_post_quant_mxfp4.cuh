@@ -360,7 +360,8 @@ struct SiluMulMxfp4TP {
 
     if constexpr (kRoundProductToBF16) {
       static_assert(kApplySwigluLimit && !kUseValidPrefix && kBlockN == 256);
-      static_assert(kRneRows == 4096 || kRneRows == 32768);
+      static_assert(
+          kRneRows == 4096 || kRneRows == 8192 || kRneRows == 32768);
       auto dev = SymbolicDevice{};
       dev.set_options<kDLCUDA>();
       TensorMatcher({kRneRows, 4608}).with_dtype<bf16_t>().with_device(dev).verify(input);

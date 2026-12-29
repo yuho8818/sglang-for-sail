@@ -126,26 +126,29 @@ def silu_and_mul_post_quant_mxfp4_bf16_rne(
 
 
 @cache_once
-def _jit_mxfp4_bf16_rne_32k_module() -> Module:
+def _jit_mxfp4_bf16_rne_long_module(rows: int) -> Module:
+    if rows not in (8192, 32768):
+        raise ValueError(f"Unexpected row count {rows}")
+    name = f"silu_and_mul_post_quant_mxfp4_bf16_rne_{rows // 1024}k"
     if not is_sail_runtime():
-        raise RuntimeError(
-            _PPU_ONLY_MSG.format(name="silu_and_mul_post_quant_mxfp4_bf16_rne_32k")
-        )
+        raise RuntimeError(_PPU_ONLY_MSG.format(name=name))
     return load_jit(
-        "silu_and_mul_post_quant_mxfp4_bf16_rne_32k",
+        name,
         "256",
         cuda_files=["elementwise/silu_and_mul_post_quant_mxfp4.cuh"],
-        cuda_wrappers=[("run", "SiluMulMxfp4TP<256,true,false,true,32768>::run")],
+        cuda_wrappers=[("run", f"SiluMulMxfp4TP<256,true,false,true,{rows}>::run")],
         extra_cuda_cflags=["-use_fast_math"],
     )
 
 
-def silu_and_mul_post_quant_mxfp4_bf16_rne_32k(
+def silu_and_mul_post_quant_mxfp4_bf16_rne_long(
     gateup: torch.Tensor, swiglu_limit: float
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Quantize 32K shared experts after rounding the clamped SwiGLU product to BF16."""
+    """Quantize full shared batches after rounding the clamped SwiGLU product to BF16."""
     if (
-        gateup.shape != (32768, 4608)
+        gateup.ndim != 2
+        or gateup.shape[0] not in (8192, 32768)
+        or gateup.shape[1] != 4608
         or gateup.dtype != torch.bfloat16
         or not gateup.is_cuda
         or not gateup.is_contiguous()
@@ -153,11 +156,12 @@ def silu_and_mul_post_quant_mxfp4_bf16_rne_32k(
         or swiglu_limit != 10.0
     ):
         raise ValueError(
-            "Expected 16-byte aligned contiguous BF16 [32768, 4608] on PPU and swiglu_limit=10"
+            "Expected 16-byte aligned contiguous BF16 [8K/32K, 4608] on PPU and swiglu_limit=10"
         )
-    module = _jit_mxfp4_bf16_rne_32k_module()
-    codes = torch.empty((32768, 1152), dtype=torch.uint8, device=gateup.device)
-    scales = torch.empty((36, 32768), dtype=torch.uint16, device=gateup.device)
+    rows = gateup.shape[0]
+    module = _jit_mxfp4_bf16_rne_long_module(rows)
+    codes = torch.empty((rows, 1152), dtype=torch.uint8, device=gateup.device)
+    scales = torch.empty((36, rows), dtype=torch.uint16, device=gateup.device)
     module.run(gateup, codes, scales, swiglu_limit, None)
     return codes, scales.t()
 

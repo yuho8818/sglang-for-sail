@@ -525,7 +525,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     dp_prefill_cuda_graph_max_prefix_len: int = 0
     global_forward_mode: Optional[ForwardMode] = None
     is_uniform_4k_extend: bool = False
-    is_uniform_32k_extend: bool = False
+    uniform_mxfp4_extend_rows: int = 0
 
     # Current layer-stack invocation; each TBO child owns a separate stream.
     residual_stream: Optional[ResidualStream] = None
@@ -1075,7 +1075,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             dp_prefill_cuda_graph_max_prefix_len=batch.dp_prefill_cuda_graph_max_prefix_len,
             global_forward_mode=batch.global_forward_mode,
             is_uniform_4k_extend=getattr(batch, "is_uniform_4k_extend", False),
-            is_uniform_32k_extend=getattr(batch, "is_uniform_32k_extend", False),
+            uniform_mxfp4_extend_rows=getattr(batch, "uniform_mxfp4_extend_rows", 0),
             is_prefill_only=batch.is_prefill_only,
             beam=beam,
             contains_last_prefill_chunk=contains_last_prefill_chunk,

@@ -452,8 +452,9 @@ def _shared_schedule(moe, forward_batch):
         return "tail" if all(0 < n <= 2048 for n in counts) else None
     # Consume the shared input on the current stream before routed dispatch can overwrite it.
     if (
-        getattr(forward_batch, "is_uniform_32k_extend", False) is True
-        and list(counts) == [32768] * 8
+        counts[0] in (8192, 32768)
+        and getattr(forward_batch, "uniform_mxfp4_extend_rows", 0) == counts[0]
+        and list(counts) == [counts[0]] * 8
         and moe.layer_id < 20
         and getattr(forward_batch, "tbo_split_seq_index", None) is None
         and envs.SGLANG_OPT_PPU_MXFP4_PREFILL_SHARED.get()
@@ -626,7 +627,7 @@ def forward_mega_moe(
         staged_shared.reduce_only = schedule == "reduce"
 
     elif schedule == "serial_mxfp4":
-        shared_output = _try_shared_mxfp4_prefill_32k(moe, forward_batch, hidden_states)
+        shared_output = _try_serial_mxfp4_prefill(moe, forward_batch, hidden_states)
         if shared_output is None:
             shared_output = moe._forward_shared_experts(hidden_states)
 
@@ -925,10 +926,12 @@ def _shared_mhc_mxfp4_input(moe, hidden_states, direct_buffer=None, *, prefill=F
     return copy_shared_mxfp4(codes, scales)
 
 
-def _shared_mhc_mxfp4_input_32k(moe, batch, hidden):
+def _serial_mxfp4_input(moe, batch, hidden):
     from sglang.srt.model_executor.forward_mode import ForwardMode
 
-    rows = 32768
+    rows = getattr(batch, "uniform_mxfp4_extend_rows", 0)
+    if rows not in (8192, 32768):
+        return None
     source = getattr(hidden, MEGA_MOE_INPUT_TAG, None)
     m = getattr(moe, "shared_experts", None)
     up, down = getattr(m, "gate_up_proj", None), getattr(m, "down_proj", None)
@@ -1000,6 +1003,14 @@ def _shared_mhc_mxfp4_input_32k(moe, batch, hidden):
         and check(scales, torch.uint16, rows, 80, dev)
     ):
         return None
+    if rows in (8192,):
+        # Per-tile repair from BF16, without a reduction to a host scalar.
+        from sglang.srt.layers.quantization.ppu_shared_guard import (
+            guarded_shared_mxfp4,
+        )
+
+        return guarded_shared_mxfp4(hidden, codes, scales)
+
     from sglang.srt.layers.quantization.ppu_shared_mxfp4_input import (
         copy_shared_mxfp4,
     )
@@ -1012,11 +1023,11 @@ def _shared_mhc_mxfp4_input_32k(moe, batch, hidden):
     return copy_shared_mxfp4(codes, scales, copy_codes=False)
 
 
-def _try_shared_mxfp4_prefill_32k(moe, batch, hidden):
-    operand = _shared_mhc_mxfp4_input_32k(moe, batch, hidden)
+def _try_serial_mxfp4_prefill(moe, batch, hidden):
+    operand = _serial_mxfp4_input(moe, batch, hidden)
     if operand is None:
         return None
-    rows, dev = 32768, hidden.device
+    rows, dev = hidden.shape[0], hidden.device
     check = _valid_mxfp4_matrix
     if not (
         type(operand).__name__ == "SharedMxfp4Input"
@@ -1028,7 +1039,7 @@ def _try_shared_mxfp4_prefill_32k(moe, batch, hidden):
     m = moe.shared_experts
     up, down = m.gate_up_proj, m.down_proj
     from sglang.kernels.ops.activation.silu_mul_quant import (
-        silu_and_mul_post_quant_mxfp4_bf16_rne_32k,
+        silu_and_mul_post_quant_mxfp4_bf16_rne_long,
     )
     from sglang.srt.layers.quantization.mxfp4 import gemm_nt_f4f4bf16
 
@@ -1036,7 +1047,7 @@ def _try_shared_mxfp4_prefill_32k(moe, batch, hidden):
     gate_up, _ = up(operand)
     if not check(gate_up, torch.bfloat16, rows, 4608, dev):
         return None
-    codes, scales = silu_and_mul_post_quant_mxfp4_bf16_rne_32k(
+    codes, scales = silu_and_mul_post_quant_mxfp4_bf16_rne_long(
         gate_up, m.swiglu_limit
     )
     if not (

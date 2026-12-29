@@ -2113,7 +2113,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     # sync all-gather (the TBO-only `global_forward_mode` is None without TBO).
     recv_skipper_forward_mode: Optional[ForwardMode] = None
     is_uniform_4k_extend: bool = False
-    is_uniform_32k_extend: bool = False
+    uniform_mxfp4_extend_rows: int = 0
     spec_verify_tier_num_tokens: int = -1
 
     # For processing logprobs

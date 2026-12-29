@@ -735,12 +735,18 @@ def prepare_mlp_sync_batch_raw(
             and mlp_sync_info.global_num_tokens == [4096] * 8
             and mlp_sync_info.tp0_info_cpu[:, 5].tolist() == [ForwardMode.EXTEND.value] * 8
         )
-        batch_to_gather.is_uniform_32k_extend = (
-            metadata_ready
-            and envs.SGLANG_OPT_PPU_MXFP4_PREFILL_SHARED.get()
-            and mlp_sync_info.global_num_tokens == [32768] * 8
-            and mlp_sync_info.tp0_info_cpu[:, 5].tolist() == [ForwardMode.EXTEND.value] * 8
-        )
+        # Record the agreed, unpadded length before the gather changes row counts.
+        batch_to_gather.uniform_mxfp4_extend_rows = 0
+        if metadata_ready and envs.SGLANG_OPT_PPU_MXFP4_PREFILL_SHARED.get():
+            counts = mlp_sync_info.global_num_tokens
+            if (
+                counts
+                and counts[0] in (8192, 32768)
+                and counts == [counts[0]] * 8
+                and mlp_sync_info.tp0_info_cpu[:, 5].tolist()
+                == [ForwardMode.EXTEND.value] * 8
+            ):
+                batch_to_gather.uniform_mxfp4_extend_rows = counts[0]
         _update_gather_batch(
             batch_to_gather,
             mlp_sync_info,
