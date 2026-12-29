@@ -348,7 +348,7 @@ __global__ __launch_bounds__(kBlockN / kElemPerThread) void silu_and_mul_post_qu
   }
 }
 
-template <int kBlockN, bool kApplySwigluLimit, bool kUseValidPrefix, bool kRoundProductToBF16 = false>
+template <int kBlockN, bool kApplySwigluLimit, bool kUseValidPrefix, bool kRoundProductToBF16 = false, int kRneRows = 4096>
 struct SiluMulMxfp4TP {
   static void
   run(const tvm::ffi::TensorView input,
@@ -360,11 +360,12 @@ struct SiluMulMxfp4TP {
 
     if constexpr (kRoundProductToBF16) {
       static_assert(kApplySwigluLimit && !kUseValidPrefix && kBlockN == 256);
+      static_assert(kRneRows == 4096 || kRneRows == 32768);
       auto dev = SymbolicDevice{};
       dev.set_options<kDLCUDA>();
-      TensorMatcher({4096, 4608}).with_dtype<bf16_t>().with_device(dev).verify(input);
-      TensorMatcher({4096, 1152}).with_dtype<uint8_t>().with_device(dev).verify(output);
-      TensorMatcher({36, 4096}).with_dtype<uint16_t>().with_device(dev).verify(output_scale);
+      TensorMatcher({kRneRows, 4608}).with_dtype<bf16_t>().with_device(dev).verify(input);
+      TensorMatcher({kRneRows, 1152}).with_dtype<uint8_t>().with_device(dev).verify(output);
+      TensorMatcher({36, kRneRows}).with_dtype<uint16_t>().with_device(dev).verify(output_scale);
       RuntimeCheck(swiglu_limit == 10.0, "BF16 RNE requires swiglu_limit=10");
       RuntimeCheck(reinterpret_cast<uintptr_t>(input.data_ptr()) % 16 == 0, "expected 16-byte aligned input");
     }

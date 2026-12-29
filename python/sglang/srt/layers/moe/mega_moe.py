@@ -450,6 +450,18 @@ def _shared_schedule(moe, forward_batch):
         return None
     if moe.layer_id >= max(sources):
         return "tail" if all(0 < n <= 2048 for n in counts) else None
+    # Consume the shared input on the current stream before routed dispatch can overwrite it.
+    if (
+        getattr(forward_batch, "is_uniform_32k_extend", False) is True
+        and list(counts) == [32768] * 8
+        and moe.layer_id < 20
+        and getattr(forward_batch, "tbo_split_seq_index", None) is None
+        and envs.SGLANG_OPT_PPU_MXFP4_PREFILL_SHARED.get()
+        and envs.SGLANG_OPT_PPU_MXFP4_PREFILL.get()
+        and not envs.SGLANG_OPT_PPU_MXFP4_PREFILL_SKIP_BF16.get()
+        and envs.SGLANG_OPT_DSV41_MEGA_MHC_ROUTED_MXFP4.get()
+    ):
+        return "serial_mxfp4"
     if all(0 < n <= 560 for n in counts):
         return "tail"
     if not all(0 < n <= 4096 for n in counts):
@@ -612,6 +624,11 @@ def forward_mega_moe(
             )
 
         staged_shared.reduce_only = schedule == "reduce"
+
+    elif schedule == "serial_mxfp4":
+        shared_output = _try_shared_mxfp4_prefill_32k(moe, forward_batch, hidden_states)
+        if shared_output is None:
+            shared_output = moe._forward_shared_experts(hidden_states)
 
     elif schedule == "tail":
         current_stream = torch.cuda.current_stream(hidden_states.device)
@@ -906,6 +923,131 @@ def _shared_mhc_mxfp4_input(moe, hidden_states, direct_buffer=None, *, prefill=F
         method._reported_shared_mhc_mxfp4 = True
         print(f"Shared gate-up reuses MHC FP4 at {rows} rows", flush=True)
     return copy_shared_mxfp4(codes, scales)
+
+
+def _shared_mhc_mxfp4_input_32k(moe, batch, hidden):
+    from sglang.srt.model_executor.forward_mode import ForwardMode
+
+    rows = 32768
+    source = getattr(hidden, MEGA_MOE_INPUT_TAG, None)
+    m = getattr(moe, "shared_experts", None)
+    up, down = getattr(m, "gate_up_proj", None), getattr(m, "down_proj", None)
+    check = _valid_mxfp4_matrix
+    dev = hidden.device
+    if not (
+        batch.forward_mode == ForwardMode.EXTEND
+        and not torch.is_grad_enabled()
+        and hidden.is_cuda
+        and check(hidden, torch.bfloat16, rows, 5120, dev)
+        and isinstance(source, tuple)
+        and len(source) == 2
+        and source[0] is not None
+        and source[1] == rows
+        and getattr(hidden, PPU_MHC_ROUTED_MXFP4_TAG, None) is None
+        and getattr(hidden, "_ppu_mhc_shared_token_fp8", None) is None
+        and type(m).__name__ == "DeepseekV2MLP"
+        and type(up).__name__ == "MergedColumnParallelLinear"
+        and type(down).__name__ == "RowParallelLinear"
+        and type(m.act_fn).__name__ == "SiluAndMul"
+        and m.swiglu_limit == 10.0
+        and not m.use_fused_clamp_act_mul
+        and up.tp_group is None
+        and down.tp_group is None
+        and up.parallel_group == down.parallel_group == "replicated"
+        and not up.gather_output
+        and not down.reduce_results
+        and not down.use_dp_attention_reduce
+        and not down.use_decode_attn_tp
+        and down.input_is_parallel
+        and up.bias is None
+        and down.bias is None
+        and type(up.quant_method).__name__
+        == type(down.quant_method).__name__
+        == "Mxfp4LinearMethod"
+        and up.quant_method.supports_shared_mhc_mxfp4
+        and not (m.allow_fused_down and hasattr(down, "weight_scale_inv"))
+        and torch.cuda.get_device_properties(dev).multi_processor_count == 39
+        and not any(
+            module._forward_hooks or module._forward_pre_hooks
+            for module in (m, up, down, m.act_fn)
+        )
+        and not torch.nn.modules.module._global_forward_hooks
+        and not torch.nn.modules.module._global_forward_pre_hooks
+        and check(up.weight, torch.uint8, 2560, 4608, dev, transposed=True)
+        and check(up.weight_scale, torch.uint16, 4608, 80, dev, transposed=True)
+        and check(down.weight, torch.uint8, 1152, 5120, dev, transposed=True)
+        and check(down.weight_scale, torch.uint16, 5120, 36, dev, transposed=True)
+    ):
+        return None
+    # Only MegaMoeFp4Input.mark is eligible. Never look up or allocate a
+    # symmetric buffer conditionally on a rank-local check.
+    buf = source[0]
+    if (
+        getattr(buf, "num_max_tokens_per_rank", 0) < rows
+        or not isinstance(getattr(buf, "x", None), torch.Tensor)
+        or not isinstance(getattr(buf, "x_sf", None), torch.Tensor)
+        or buf.x.ndim != 2
+        or buf.x_sf.ndim != 4
+        or min(buf.x_sf.shape[:2]) <= 0
+    ):
+        return None
+    codes = buf.x[:rows]
+    scales = buf.x_sf[0, 0, :rows]
+    if check(scales, torch.uint8, rows, 160, dev):
+        scales = scales.view(torch.uint16)
+    if not (
+        check(codes, torch.uint8, rows, 2560, dev)
+        and check(scales, torch.uint16, rows, 80, dev)
+    ):
+        return None
+    from sglang.srt.layers.quantization.ppu_shared_mxfp4_input import (
+        copy_shared_mxfp4,
+    )
+
+    # DG does not clamp tiny groups to 1e-10 like downcast_to_mxfp4.
+    # Each rank checks the scale range locally without changing collective order.
+    lo, hi = torch.aminmax(scales.view(torch.uint8))
+    if not bool(((lo >= 92) & (hi <= 253)).item()):
+        return None
+    return copy_shared_mxfp4(codes, scales, copy_codes=False)
+
+
+def _try_shared_mxfp4_prefill_32k(moe, batch, hidden):
+    operand = _shared_mhc_mxfp4_input_32k(moe, batch, hidden)
+    if operand is None:
+        return None
+    rows, dev = 32768, hidden.device
+    check = _valid_mxfp4_matrix
+    if not (
+        type(operand).__name__ == "SharedMxfp4Input"
+        and check(operand.codes, torch.uint8, rows, 2560, dev)
+        and check(operand.scales, torch.uint16, rows, 80, dev, transposed=True)
+    ):
+        return None
+
+    m = moe.shared_experts
+    up, down = m.gate_up_proj, m.down_proj
+    from sglang.kernels.ops.activation.silu_mul_quant import (
+        silu_and_mul_post_quant_mxfp4_bf16_rne_32k,
+    )
+    from sglang.srt.layers.quantization.mxfp4 import gemm_nt_f4f4bf16
+
+    # Gate/Up finishes reading the buffer before routed dispatch on the same stream.
+    gate_up, _ = up(operand)
+    if not check(gate_up, torch.bfloat16, rows, 4608, dev):
+        return None
+    codes, scales = silu_and_mul_post_quant_mxfp4_bf16_rne_32k(
+        gate_up, m.swiglu_limit
+    )
+    if not (
+        check(codes, torch.uint8, rows, 1152, dev)
+        and check(scales, torch.uint16, rows, 36, dev, transposed=True)
+    ):
+        return None
+    del gate_up
+    out = torch.empty((rows, 5120), dtype=torch.bfloat16, device=dev)
+    gemm_nt_f4f4bf16(codes, scales, down.weight.t(), down.weight_scale, None, out)
+    return out
 
 
 def ppu_mega_moe_mxfp4_target(moe: DeepseekV2MoE, rows: int, device: torch.device):

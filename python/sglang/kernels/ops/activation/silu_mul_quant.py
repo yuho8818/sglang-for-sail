@@ -126,6 +126,43 @@ def silu_and_mul_post_quant_mxfp4_bf16_rne(
 
 
 @cache_once
+def _jit_mxfp4_bf16_rne_32k_module() -> Module:
+    if not is_sail_runtime():
+        raise RuntimeError(
+            _PPU_ONLY_MSG.format(name="silu_and_mul_post_quant_mxfp4_bf16_rne_32k")
+        )
+    return load_jit(
+        "silu_and_mul_post_quant_mxfp4_bf16_rne_32k",
+        "256",
+        cuda_files=["elementwise/silu_and_mul_post_quant_mxfp4.cuh"],
+        cuda_wrappers=[("run", "SiluMulMxfp4TP<256,true,false,true,32768>::run")],
+        extra_cuda_cflags=["-use_fast_math"],
+    )
+
+
+def silu_and_mul_post_quant_mxfp4_bf16_rne_32k(
+    gateup: torch.Tensor, swiglu_limit: float
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Quantize 32K shared experts after rounding the clamped SwiGLU product to BF16."""
+    if (
+        gateup.shape != (32768, 4608)
+        or gateup.dtype != torch.bfloat16
+        or not gateup.is_cuda
+        or not gateup.is_contiguous()
+        or gateup.data_ptr() % 16
+        or swiglu_limit != 10.0
+    ):
+        raise ValueError(
+            "Expected 16-byte aligned contiguous BF16 [32768, 4608] on PPU and swiglu_limit=10"
+        )
+    module = _jit_mxfp4_bf16_rne_32k_module()
+    codes = torch.empty((32768, 1152), dtype=torch.uint8, device=gateup.device)
+    scales = torch.empty((36, 32768), dtype=torch.uint16, device=gateup.device)
+    module.run(gateup, codes, scales, swiglu_limit, None)
+    return codes, scales.t()
+
+
+@cache_once
 def _jit_fp8_module(apply_clamp: bool, apply_gemm1_alpha: bool) -> Module:
     if not is_sail_runtime():
         raise RuntimeError(

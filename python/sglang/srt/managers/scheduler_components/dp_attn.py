@@ -735,6 +735,12 @@ def prepare_mlp_sync_batch_raw(
             and mlp_sync_info.global_num_tokens == [4096] * 8
             and mlp_sync_info.tp0_info_cpu[:, 5].tolist() == [ForwardMode.EXTEND.value] * 8
         )
+        batch_to_gather.is_uniform_32k_extend = (
+            metadata_ready
+            and envs.SGLANG_OPT_PPU_MXFP4_PREFILL_SHARED.get()
+            and mlp_sync_info.global_num_tokens == [32768] * 8
+            and mlp_sync_info.tp0_info_cpu[:, 5].tolist() == [ForwardMode.EXTEND.value] * 8
+        )
         _update_gather_batch(
             batch_to_gather,
             mlp_sync_info,
