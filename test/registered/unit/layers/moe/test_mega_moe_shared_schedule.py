@@ -1,4 +1,4 @@
-"""CPU-only dispatch checks for SAIL prefill shared experts."""
+"""CPU-only SAIL MegaMoE scheduling and verification dispatch checks."""
 
 import ast
 import sys
@@ -10,6 +10,34 @@ import pytest
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+
+
+@pytest.mark.parametrize(
+    "batch,rows,expected",
+    [(8, 32, 0), (16, 64, 16), (32, 128, 32), (64, 256, 0), (16, 48, 0), (32, 64, 0)],
+)
+def test_fp4_verify_tier(batch, rows, expected):
+    path = Path(__file__).resolve().parents[5] / "python/sglang/srt/layers/moe/mega_moe.py"
+    tree = ast.parse(path.read_text())
+    tree.body = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_fp4_verify_batch_size"
+    ]
+    ns = {"_is_sail": True, "get_is_capture_mode": lambda: True}
+    exec(compile(tree, str(path), "exec"), ns)  # noqa: S102
+    select = ns["_fp4_verify_batch_size"]
+    inputs = Mock(batch_size=batch)
+    inputs.forward_mode.is_target_verify.return_value = True
+    assert select(inputs, rows) == expected
+    assert select(None, rows) == 0
+    inputs.forward_mode.is_target_verify.return_value = False
+    assert select(inputs, rows) == 0
+    inputs.forward_mode.is_target_verify.return_value = True
+    ns["get_is_capture_mode"] = lambda: False
+    assert select(inputs, rows) == 0
+    ns.update(_is_sail=False, get_is_capture_mode=lambda: True)
+    assert select(inputs, rows) == 0
 
 
 @pytest.fixture(scope="module")
