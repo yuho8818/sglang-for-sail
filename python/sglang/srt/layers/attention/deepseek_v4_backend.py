@@ -3529,6 +3529,13 @@ class DeepseekV4AttnBackend(
             request_window_layout=request_layout,
             paged_swa=paged_swa,
             query_lens_cpu=query_lens_cpu,
+            compact_paged_swa=(
+                _is_sail
+                and tail is not None
+                and tail.cp_metadata is None
+                and tail.scatter_indices is None
+                and num_queries == num_qo_tokens
+            ),
         )
 
     @staticmethod
