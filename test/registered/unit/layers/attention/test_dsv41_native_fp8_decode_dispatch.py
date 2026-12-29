@@ -122,7 +122,7 @@ def test_dspark_draft_keeps_flashmla_pages(monkeypatch, enabled, mode):
         head_dim=512,
         qk_rope_head_dim=64,
     )
-    model = SimpleNamespace(config=config)
+    model = SimpleNamespace(config=config, _opt_markov_w2_tp_shard=False)
     direct_error = dspark.DeepseekV4ForCausalLMDSpark._direct_weight_update_error.fget
     backend = object.__new__(mega.DeepseekV4MegaAttnBackend)
     backend.is_dspark_draft = True

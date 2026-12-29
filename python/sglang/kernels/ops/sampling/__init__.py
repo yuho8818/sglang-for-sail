@@ -175,6 +175,16 @@ register_kernel(
 )
 register_kernel(
     KernelSpec(
+        op="sampling.ppu_deepselect_topk",
+        backend=KernelBackend.DEEPSELECT,
+        target="sglang.kernels.ops.sampling.topk:ppu_deepselect_topk",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(8, 9), require_sail=True)}
+        ),
+    )
+)
+register_kernel(
+    KernelSpec(
         op="sampling.snapshot_selection",
         backend=KernelBackend.TRITON,
         target="sglang.kernels.ops.sampling.beam_selection:snapshot_selection",

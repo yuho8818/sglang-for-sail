@@ -742,6 +742,7 @@ class TestDSparkDirectWeightUpdateGuard(CustomTestCase):
         def __init__(self, config):
             super().__init__()
             self.config = config
+            self._opt_markov_w2_tp_shard = False
 
     def _config(self, **overrides):
         base = dict(

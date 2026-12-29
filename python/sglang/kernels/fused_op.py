@@ -10,7 +10,7 @@ a proper :class:`torch.nn.Module` and covers **two independent dimensions**:
   (:class:`~sglang.kernels.spec.KernelBackend`): ``forward_native`` (pure
   torch, required), ``forward_torch_compile``, ``forward_triton``,
   ``forward_tilelang``, ``forward_jit``, ``forward_aot``, ``forward_cute_dsl``, ``forward_helion``,
-  ``forward_flashinfer``, ``forward_deepgemm``, ``forward_aiter``,
+  ``forward_flashinfer``, ``forward_deepgemm``, ``forward_deepselect``, ``forward_aiter``,
   ``forward_torch_npu``. Which *devices* a backend supports is per-``(op,
   backend)`` metadata (:attr:`BaseFusedOp.capabilities`), never implied by the
   backend name.
@@ -117,6 +117,7 @@ BACKEND_METHODS: Dict[KernelBackend, str] = {
     KernelBackend.FLASHINFER: "forward_flashinfer",
     KernelBackend.FLASHMLA: "forward_flashmla",
     KernelBackend.DEEPGEMM: "forward_deepgemm",
+    KernelBackend.DEEPSELECT: "forward_deepselect",
     KernelBackend.AITER: "forward_aiter",
     KernelBackend.TORCH_NPU: "forward_torch_npu",
 }
@@ -137,6 +138,7 @@ DEFAULT_PRIORITY: Tuple[KernelBackend, ...] = (
     KernelBackend.FLASHINFER,
     KernelBackend.FLASHMLA,
     KernelBackend.DEEPGEMM,
+    KernelBackend.DEEPSELECT,
     KernelBackend.CUTE_DSL,
     KernelBackend.HELION,
     KernelBackend.TILELANG,
@@ -494,6 +496,9 @@ class BaseFusedOp(nn.Module, ABC):
 
     def forward_deepgemm(self, *args, **kwargs):
         raise NotImplementedError(f"{self._op_label()}: no deepgemm backend")
+
+    def forward_deepselect(self, *args, **kwargs):
+        raise NotImplementedError(f"{self._op_label()}: no deepselect backend")
 
     def forward_aiter(self, *args, **kwargs):
         raise NotImplementedError(f"{self._op_label()}: no aiter backend")
