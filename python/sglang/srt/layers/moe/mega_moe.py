@@ -580,6 +580,7 @@ def forward_mega_moe(
             eplb_load_row=eplb_load_row,
             use_ultra_ep=use_ultra_ep,
             staged_shared=staged_shared,
+            shared_overlap=fork_mega_moe and not fused_shared,
         )
 
     if schedule == "front":
@@ -826,6 +827,7 @@ def _run_mega_routed(
     eplb_load_row: Optional[torch.Tensor] = None,
     use_ultra_ep: bool = False,
     staged_shared=None,
+    shared_overlap: bool = False,
 ) -> torch.Tensor:
     hidden_size = moe.config.hidden_size
     buf = _mega_moe_buffer(moe, use_ultra_ep=use_ultra_ep)
@@ -859,6 +861,7 @@ def _run_mega_routed(
                 input_ids_global,
                 gate_buf,
                 forward_batch,
+                shared_overlap=shared_overlap,
             )
 
     if routing is not None:
