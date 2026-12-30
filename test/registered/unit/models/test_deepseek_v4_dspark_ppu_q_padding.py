@@ -163,8 +163,11 @@ def _make_fake_dspark_attn():
         n_local_groups * o_lora_rank, n_local_heads * head_dim // n_local_groups
     )
 
-    def _compute_q(x, positions, q_out=None, *, mega=False, mega_fp8=False):
+    def _compute_q(
+        x, positions, q_out=None, *, mega=False, mega_fp8=False, tune_gemms=False
+    ):
         assert not mega_fp8
+        assert not tune_gemms
         if q_out is not None:
             return q_out
         return torch.zeros(x.shape[0], n_local_heads, head_dim)
@@ -195,6 +198,7 @@ def _make_fake_dspark_attn():
         _store_block_kv=lambda **kwargs: None,
         _compute_q=_compute_q,
         _mega_decode_active=lambda: False,
+        _use_draft_fp8_projection_tiles=lambda *_: False,
         _local_attn_sink=lambda: torch.zeros(max(n_local_heads, dspark._PAD_NUM_HEADS)),
     )
 
@@ -705,7 +709,9 @@ class TestDSparkMegaDerivedWeightCache(CustomTestCase):
         stage = SimpleNamespace(
             self_attn=attn, refresh_mhc_norm_weight_cache=lambda: None
         )
-        holder = SimpleNamespace(stages=[stage])
+        holder = SimpleNamespace(
+            stages=[stage], markov_head=SimpleNamespace(), draft_expert_layout=None
+        )
         holder.post_load_weights = MethodType(
             dspark.DeepseekV4ForCausalLMDSpark.post_load_weights, holder
         )
@@ -730,7 +736,9 @@ class TestDSparkMegaDerivedWeightCache(CustomTestCase):
         stage = SimpleNamespace(
             self_attn=attn, refresh_mhc_norm_weight_cache=lambda: None
         )
-        holder = SimpleNamespace(stages=[stage])
+        holder = SimpleNamespace(
+            stages=[stage], markov_head=SimpleNamespace(), draft_expert_layout=None
+        )
         holder.post_load_weights = MethodType(
             dspark.DeepseekV4ForCausalLMDSpark.post_load_weights, holder
         )
@@ -1146,7 +1154,9 @@ class TestMegaDerivedTensorsStayOutOfPreshardedExtras(CustomTestCase):
         stage = SimpleNamespace(
             self_attn=attn, refresh_mhc_norm_weight_cache=lambda: None
         )
-        holder = SimpleNamespace(stages=[stage])
+        holder = SimpleNamespace(
+            stages=[stage], markov_head=SimpleNamespace(), draft_expert_layout=None
+        )
         holder.post_load_weights = MethodType(
             dspark.DeepseekV4ForCausalLMDSpark.post_load_weights, holder
         )

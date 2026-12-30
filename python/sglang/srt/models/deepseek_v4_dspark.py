@@ -522,6 +522,63 @@ class DSparkAttention(MqaAttentionBase):
             positions=positions,
         )
 
+    def _use_draft_fp8_projection_tiles(self, activation, forward_batch, pool):
+        return (
+            _is_sail
+            and self.is_dsv41
+            and self.attn_tp_size == 1
+            and envs.SGLANG_EXPERIMENT_PPU_DSV41_DRAFT_ATTN_FP8_TILES.get()
+            and forward_batch.forward_mode.is_target_verify()
+            and get_is_capture_mode()
+            and activation.shape == (192, 5120)
+            and activation.is_cuda
+            and pool.uniform_fp8
+            and envs.SGLANG_SAIL_DEEPGEMM_DENSE.get()
+            and ENABLE_JIT_DEEPGEMM
+            and torch.cuda.get_device_properties(
+                activation.device
+            ).multi_processor_count
+            == 36
+        )
+
+    def _run_draft_fp8_projection(self, linear, activation, shape, tile):
+        from sglang.kernels.ops.quantization.fp8_kernel import (
+            sglang_per_token_quant_fp8,
+        )
+        from sglang.srt.layers.quantization.fp8_utils import is_per_token_fp8_linear
+
+        width, inner = shape
+        if (
+            activation.shape != (192, inner)
+            or activation.dtype != torch.bfloat16
+            or not activation.is_cuda
+            or not activation.is_contiguous()
+            or getattr(linear, "bias", None) is not None
+            or getattr(linear, "use_decode_attn_tp", False)
+            or getattr(linear, "gather_output", False)
+            or not is_per_token_fp8_linear(linear)
+            or linear.weight.shape != (inner, width)
+        ):
+            return None
+
+        weight = linear.weight.t()
+        # Canonical post-load weights are transposed views, so this should not
+        # need a layout copy. Keep the regular projection for other strides.
+        if not weight.is_contiguous():
+            return None
+
+        import deep_gemm
+
+        quantized = sglang_per_token_quant_fp8(activation)
+        out = activation.new_empty((192, width))
+        deep_gemm.fp8_gemm_nt(
+            quantized,
+            (weight, linear.weight_scale),
+            out,
+            configs=(36, *tile, (0, 0, 0)),
+        )
+        return out
+
     def _compute_q(
         self,
         x: torch.Tensor | Tuple[torch.Tensor, torch.Tensor, torch.dtype],
@@ -531,6 +588,7 @@ class DSparkAttention(MqaAttentionBase):
         mega: bool = False,
         mega_fp8: bool = False,
         projected_q: Optional[torch.Tensor] = None,
+        tune_gemms: bool = False,
     ) -> torch.Tensor:
         if projected_q is None:
             q, _ = self.wq_a(x)
@@ -570,7 +628,15 @@ class DSparkAttention(MqaAttentionBase):
                 out = q.new_empty(q.shape[0], self.n_local_heads, self.head_dim)
                 q = pack_query(q, self.n_local_heads, out=out)
             return q.view(-1, self.n_local_heads, self.head_dim)
-        q, _ = self.wq_b(q)
+        tuned = None
+        if tune_gemms:
+            tuned = self._run_draft_fp8_projection(
+                self.wq_b, q, (32768, 1280), (192, 256, 128, 48, 64, 3)
+            )
+        if tuned is None:
+            q, _ = self.wq_b(q)
+        else:
+            q = tuned
         q = q.view(-1, self.n_local_heads, self.head_dim)
         if not self.q_head_norm:
             if q_out is not None and q_out.dtype == torch.float8_e4m3fn:
@@ -640,6 +706,9 @@ class DSparkAttention(MqaAttentionBase):
         pool = _resolve_dspark_pool()
         attn_backend = get_attn_backend()
         rd = self.rope_head_dim
+        tune_gemms = self._use_draft_fp8_projection_tiles(
+            hidden_states, forward_batch, pool
+        )
 
         mega_bf16 = (
             self._mega_decode_active()
@@ -734,6 +803,7 @@ class DSparkAttention(MqaAttentionBase):
                     mega=mega_bf16,
                     mega_fp8=mega_fp8,
                     projected_q=q_a,
+                    tune_gemms=tune_gemms,
                 )
                 current.wait_stream(store_stream)
             else:
@@ -745,6 +815,7 @@ class DSparkAttention(MqaAttentionBase):
                     mega=mega_bf16,
                     mega_fp8=mega_fp8,
                     projected_q=q_a,
+                    tune_gemms=tune_gemms,
                 )
         elif enable_multi_stream:
             current_stream = torch.get_device_module().current_stream()
@@ -763,7 +834,12 @@ class DSparkAttention(MqaAttentionBase):
                     pool=pool,
                 )
             q = self._compute_q(
-                x_proj, positions, q_out=q_out, mega=mega_bf16, mega_fp8=mega_fp8
+                x_proj,
+                positions,
+                q_out=q_out,
+                mega=mega_bf16,
+                mega_fp8=mega_fp8,
+                tune_gemms=tune_gemms,
             )
             current_stream.wait_stream(stream_kv)
         else:
@@ -776,7 +852,12 @@ class DSparkAttention(MqaAttentionBase):
                 pool=pool,
             )
             q = self._compute_q(
-                x_proj, positions, q_out=q_out, mega=mega_bf16, mega_fp8=mega_fp8
+                x_proj,
+                positions,
+                q_out=q_out,
+                mega=mega_bf16,
+                mega_fp8=mega_fp8,
+                tune_gemms=tune_gemms,
             )
 
         if q_padded is not None:
@@ -882,7 +963,13 @@ class DSparkAttention(MqaAttentionBase):
         else:
             o = torch.einsum("bgd,grd->bgr", o.float(), wo_a.float()).to(q.dtype)
         value = o.reshape(o.shape[0], o.shape[1] * o.shape[2])
-        out, _ = self.wo_b(value, skip_all_reduce=defer_all_reduce)
+        out = None
+        if tune_gemms:
+            out = self._run_draft_fp8_projection(
+                self.wo_b, value, (5120, 8192), (192, 160, 128, 48, 32, 3)
+            )
+        if out is None:
+            out, _ = self.wo_b(value, skip_all_reduce=defer_all_reduce)
         return (
             mhc.AttnOutput(out)
             if _is_cuda and defer_all_reduce and self.attn_tp_size > 1

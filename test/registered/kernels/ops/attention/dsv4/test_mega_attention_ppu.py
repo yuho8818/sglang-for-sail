@@ -729,7 +729,9 @@ class TestDSparkAttentionMegaPpu(CustomTestCase):
         stage = SimpleNamespace(
             self_attn=attn, refresh_mhc_norm_weight_cache=lambda: None
         )
-        holder = SimpleNamespace(stages=[stage])
+        holder = SimpleNamespace(
+            stages=[stage], markov_head=SimpleNamespace(), draft_expert_layout=None
+        )
         holder.post_load_weights = MethodType(
             DeepseekV4ForCausalLMDSpark.post_load_weights, holder
         )
