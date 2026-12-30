@@ -5,7 +5,10 @@ import torch
 
 from sglang.kernels.ops.moe.mega_gate import bf16_mega_gate
 from sglang.srt.environ import envs
-from sglang.srt.layers.moe.mega_gate import _use_benchmark_random_routing
+from sglang.srt.layers.moe.mega_gate import (
+    _packed_gate_overlap,
+    _use_benchmark_random_routing,
+)
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import is_sail
@@ -17,6 +20,33 @@ register_ppu_ci(est_time=15, suite="extra-test-1-gpu-ppu")
 
 @unittest.skipUnless(is_sail(), "requires PPU")
 class TestMegaGatePhysicalRouting(CustomTestCase):
+    def test_packed_gate_overlap(self):
+        up = SimpleNamespace(_ppu_b64=object())
+        moe = SimpleNamespace(
+            topk=SimpleNamespace(is_draft=False),
+            shared_experts=SimpleNamespace(gate_up_proj=up),
+            is_hash=False,
+        )
+        batch = SimpleNamespace(
+            spec_algorithm=SpeculativeAlgorithm.DSPARK,
+            forward_mode=ForwardMode.TARGET_VERIFY,
+        )
+        for draft in (False, True):
+            moe.topk.is_draft = draft
+            for bs in (8, 16, 32, 64, 128, 256):
+                batch.batch_size = bs
+                rows = bs * (3 if draft else 4)
+                self.assertEqual(
+                    _packed_gate_overlap(moe, batch, rows), bs == (64 if draft else 32)
+                )
+                self.assertFalse(_packed_gate_overlap(moe, batch, rows - 1))
+        batch.batch_size = 64
+        batch.forward_mode = ForwardMode.EXTEND
+        self.assertFalse(_packed_gate_overlap(moe, batch, 192))
+        batch.forward_mode = ForwardMode.TARGET_VERIFY
+        up._ppu_b64 = None
+        self.assertFalse(_packed_gate_overlap(moe, batch, 192))
+
     def test_dspark_draft_random_dispatch(self):
         for enabled in (False, True):
             with envs.SGLANG_SIMULATE_MEGAGATE_RANDOM_EXPERTS.override(enabled):
