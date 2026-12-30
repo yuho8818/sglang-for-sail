@@ -688,13 +688,15 @@ class TestDSV41SparseIndexerSupport(unittest.TestCase):
         k_cache = MagicMock()
         get_cache = Mock(return_value=k_cache)
         prefill_logits = Mock(return_value=MagicMock())
-        topk_sparse = Mock()
+        captured_topk = Mock()
+        raw_topk = Mock()
         ns = {
             "CANDIDATE_BLOCK_SIZE": 8,
             "quantize_index_q": Mock(),
             "get_index_k_cache": get_cache,
             "_prefill_table_logits": prefill_logits,
-            "topk_transform_sparse": topk_sparse,
+            "_captured_sparse_topk": captured_topk,
+            "_run_sparse_topk": raw_topk,
             "torch": MagicMock(),
         }
         tree = ast.parse(sparse_path.read_text())
@@ -750,7 +752,26 @@ class TestDSV41SparseIndexerSupport(unittest.TestCase):
         prefill_logits.assert_called_once_with(
             published, q_int8, None, folded_w, k_cache
         )
-        self.assertEqual(topk_sparse.call_count, 2)
+        captured_topk.assert_called_once_with(
+            prefill_logits.return_value,
+            published.valid_lens,
+            published.blocks,
+            published.phys_blocks,
+            out_raw[:4, :64],
+            out_page[:4, :64],
+        )
+        raw_topk.assert_not_called()
+
+        inputs.out_page_indices = None
+        with patch.dict(sys.modules, {int8_module.__name__: int8_module}):
+            ns["consume_prefill_captured"](backend, inputs, published)
+        captured_topk.assert_called_once()
+        raw_topk.assert_called_once_with(
+            prefill_logits.return_value,
+            published.valid_lens,
+            published.blocks,
+            out_raw[:4, :64],
+        )
 
     def test_int8_torch_prefill_accepts_the_gathered_k_tuple(self):
         """gather_int8_index_k returns (k, scales); the row-chunk budget must not

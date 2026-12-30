@@ -87,9 +87,15 @@ def test_sparse_candidates_keep_release_fallback_when_block_topk_is_disabled():
     fallback = Mock()
     namespace = _load_helpers(
         "v41_indexer/sparse_table.py",
-        ["_select_decode_candidates"],
+        ["_select_decode_candidates", "_run_sparse_topk"],
         {
             "supports_sail_block_topk": supports,
+            "torch": SimpleNamespace(Tensor=object, bfloat16="bf16"),
+            "is_sail": lambda: True,
+            "deep_select": SimpleNamespace(_wheel_available=lambda: False),
+            "envs": SimpleNamespace(
+                SGLANG_OPT_DSV41_TOPK_V2=SimpleNamespace(get=lambda: False)
+            ),
             "topk_transform_sparse": fallback,
             "CANDIDATE_BLOCK_SIZE": 8,
         },
