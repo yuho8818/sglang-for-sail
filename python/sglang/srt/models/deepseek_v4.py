@@ -5321,7 +5321,9 @@ class DeepseekV4Model(nn.Module):
             if any(layer is not None for layer in engrams):
                 from sglang.srt.layers.engram import prefetch_engram_peer_rows
 
-                prefetch_engram_peer_rows(engrams, hash_ids)
+                prefetch_engram_peer_rows(
+                    engrams, hash_ids, forward_batch, hidden_states
+                )
         tail = None
         if (
             self.late_layer_start is not None
