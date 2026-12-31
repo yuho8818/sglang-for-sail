@@ -2388,6 +2388,7 @@ class Envs:
     SGLANG_OPT_DSV41_TOPK_V2 = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_OPT_DSV41_DECODE_TOPK_V2"
     )
+    SGLANG_EXPERIMENT_PPU_DSV41_TARGET_WEIGHT_CACHE = EnvBool(False)
     SGLANG_FP8_PAGED_MQA_LOGITS_TORCH = EnvBool(False)
     SGLANG_OPT_FLASHMLA_SPARSE_PREFILL = EnvBool(True)
     # Force the Q8KV8 sparse prefill on/off regardless of --dsv4-prefill-backend.
