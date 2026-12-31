@@ -6,7 +6,6 @@ interleaved ``V41_NEW`` arrangement) natively. ``use_legacy=False`` therefore ha
 to reach the wheel instead of being rejected by the wrapper.
 """
 
-import os
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -95,30 +94,26 @@ class TestPpuFlashMlaWrapper(unittest.TestCase):
             _native_fp8_prefill_logged=False,
         )
         kv = torch.zeros((4, 1, 512), dtype=torch.bfloat16)
-        for enabled, decode, sail, sm, supported, heads, width, expected in (
-            (False, False, True, 89, True, 64, 640, False),
-            (False, True, True, 89, True, 64, 640, False),
-            (True, False, False, 89, True, 64, 640, False),
-            (True, False, True, 80, True, 64, 640, False),
-            (True, False, True, 89, False, 64, 640, False),
-            (True, False, True, 89, True, 8, 128, False),
-            (True, False, True, 89, True, 64, 2177, False),
-            (True, False, True, 89, True, 64, 640, True),
-            (True, True, True, 89, True, 64, 640, True),
-            (True, True, True, 89, True, 128, 2176, True),
+        for enabled, sail, sm, supported, heads, width, expected in (
+            (False, True, 89, True, 64, 640, False),
+            (True, False, 89, True, 64, 640, False),
+            (True, True, 80, True, 64, 640, False),
+            (True, True, 89, False, 64, 640, False),
+            (True, True, 89, True, 8, 128, False),
+            (True, True, 89, True, 64, 2177, False),
+            (True, True, 89, True, 64, 640, True),
+            (True, True, 89, True, 128, 2176, True),
         ):
             with (
                 self.subTest(
                     enabled=enabled,
-                    decode=decode,
                     sail=sail,
                     sm=sm,
                     supported=supported,
                     heads=heads,
                     width=width,
                 ),
-                backend.envs.SGLANG_OPT_DSV41_MEGA_FP8_PREFILL.override(enabled),
-                mock.patch.dict(os.environ, {"SGLANG_OPT_DSV41_MEGA_FP8": str(int(decode))}),
+                backend.envs.SGLANG_OPT_DSV41_MEGA_FP8.override(enabled),
                 mock.patch.object(
                     backend,
                     "get_platform",
@@ -153,7 +148,7 @@ class TestPpuFlashMlaWrapper(unittest.TestCase):
                 api.flash_mla_mega_decode.assert_not_called()
 
         state.is_dsv41 = False
-        with backend.envs.SGLANG_OPT_DSV41_MEGA_FP8_PREFILL.override(True):
+        with backend.envs.SGLANG_OPT_DSV41_MEGA_FP8.override(True):
             self.assertFalse(
                 backend.DeepseekV4MegaAttnBackend._can_use_native_fp8_prefill(
                     state, 64, 640

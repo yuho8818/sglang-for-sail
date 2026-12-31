@@ -94,7 +94,10 @@ __global__ __launch_bounds__(kThreads) void select(
     }
   }
   __syncthreads();
-  if (pivot < 0) {
+  // Every warp must snapshot the decision before thread 0 can reset the shared pivot.
+  const bool need_retry = pivot < 0;
+  __syncthreads();
+  if (need_retry) {
     // The estimate missed the boundary. Two exact BF16 radix digits cover the entire row.
     if (tid == 0) {
       pivot = 0;

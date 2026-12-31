@@ -98,6 +98,44 @@ logger = logging.getLogger(__name__)
 
 _is_npu = is_npu()
 _is_cpu = is_cpu()
+_is_ppu = is_sail()
+_SAIL_12BIT_ALLOC = None
+
+
+def _get_sail_12bit_alloc():
+    global _SAIL_12BIT_ALLOC
+    if _SAIL_12BIT_ALLOC is None:
+        from sglang.srt.hardware_backend.sail.bf16_12bit_weights import (
+            try_sail_12bit_dense_alloc,
+        )
+
+        _SAIL_12BIT_ALLOC = try_sail_12bit_dense_alloc
+    return _SAIL_12BIT_ALLOC
+
+
+def sail_deepgemm_lm_head(
+    lhs: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    out: Optional[torch.Tensor] = None,
+    fp32_out: bool = False,
+) -> Optional[torch.Tensor]:
+    """Opt-in SAIL DeepGEMM BF16 route for unquantized lm_head projections."""
+    if not (_is_ppu and envs.SGLANG_SAIL_DEEPGEMM_LM_HEAD.get()):
+        return None
+    # FP32-out regresses above M=1024 vs vendor BLAS; BF16-out stays net-positive.
+    if fp32_out and lhs.dim() == 2 and lhs.shape[0] > 1024:
+        return None
+    from sglang.srt.layers.quantization.unquant import sail_deepgemm_bf16_linear
+
+    return sail_deepgemm_bf16_linear(
+        lhs,
+        weight,
+        out=out,
+        out_dtype=torch.float32 if fp32_out else torch.bfloat16,
+    )
+
+
 # On gfx1250, torch.mm for a bf16 lm_head is slower than aiter's GEMM.
 _use_aiter_lm_head = is_hip() and envs.SGLANG_USE_AITER.get() and is_gfx1250_supported()
 if _use_aiter_lm_head:
@@ -1498,59 +1536,32 @@ class LogitsProcessor(nn.Module):
                 and hidden_states.dtype == lm_head.weight.dtype
                 and hidden_states.dtype in (torch.float16, torch.bfloat16)
             )
-            if envs.SGLANG_OPT_PPU_DSV41_BF16_LM_HEAD.get() and self.rl_on_policy_target is None:
-                from sglang.kernels.ops.gemm.ppu_bf16_projection import (
-                    try_ppu_bf16_lm_head,
-                )
-
-                output_dtype = (
-                    torch.float32 if self.use_fp32_lm_head or self.use_fp32_lm_head_output else torch.bfloat16
-                )
-                result = try_ppu_bf16_lm_head(
-                    hidden_states,
-                    lm_head.weight,
-                    output_dtype,
-                    bias=embedding_bias,
-                    out=out,
-                )
-                if result is not None:
-                    return result
             # A shared FP32 buffer must not change the lm_head's output precision.
             # Keep the same rounding as the unbuffered path unless FP32 is enabled.
             if use_mm_out_dtype and (
                 self.use_fp32_lm_head or self.use_fp32_lm_head_output
             ):
-                if (
-                    envs.SGLANG_OPT_PPU_DSV41_LARGE_BF16_LM_HEAD.get()
-                    and embedding_bias is None
-                    and self.rl_on_policy_target is None
-                ):
-                    from sglang.kernels.ops.gemm.ppu_bf16_projection import (
-                        try_large_lm_head,
-                    )
+                logits = sail_deepgemm_lm_head(
+                    hidden_states, lm_head.weight, out=out, fp32_out=True
+                )
+                if logits is None:
+                    if out is None and _gfx1250_lmhead_applies(
+                        hidden_states, lm_head.weight
+                    ):
+                        # gfx1250: hipBLASLt's FP32-output pick is slow at decode
+                        # widths; split-K Triton head instead.
+                        from sglang.kernels.ops.gemm.lmhead_splitk_fp32 import (
+                            lmhead_fp32,
+                        )
 
-                    result = try_large_lm_head(
-                        hidden_states, lm_head.weight, torch.float32, out=out
-                    )
-                    if result is not None:
-                        return result
-                if out is None and _gfx1250_lmhead_applies(
-                    hidden_states, lm_head.weight
-                ):
-                    # gfx1250: hipBLASLt's FP32-output pick is slow at decode
-                    # widths; split-K Triton head instead.
-                    from sglang.kernels.ops.gemm.lmhead_splitk_fp32 import (
-                        lmhead_fp32,
-                    )
-
-                    logits = lmhead_fp32(hidden_states, lm_head.weight)
-                else:
-                    logits = torch.mm(
-                        hidden_states,
-                        lm_head.weight.T,
-                        out_dtype=torch.float32,
-                        out=out,
-                    )
+                        logits = lmhead_fp32(hidden_states, lm_head.weight)
+                    else:
+                        logits = torch.mm(
+                            hidden_states,
+                            lm_head.weight.T,
+                            out_dtype=torch.float32,
+                            out=out,
+                        )
             elif self.use_fp32_lm_head:
                 logits = torch.matmul(
                     hidden_states.to(torch.float32),
@@ -1572,10 +1583,45 @@ class LogitsProcessor(nn.Module):
                 logits = tgemm.mm(hidden_states, lm_head.weight)
             else:
                 lhs = hidden_states.to(lm_head.weight.dtype)
-                if out is not None and out.dtype == lm_head.weight.dtype:
-                    logits = torch.matmul(lhs, lm_head.weight.T, out=out)
-                else:
-                    logits = torch.matmul(lhs, lm_head.weight.T)
+                used_sail_12bit = False
+                if (
+                    _is_ppu
+                    and envs.SGLANG_SAIL_12BIT_BF16_WEIGHTS.get()
+                    and lhs.is_cuda
+                    and lhs.dim() == 2
+                    and 1 <= lhs.shape[0] <= 64
+                    and lhs.shape[1] > 0
+                    and lhs.dtype == torch.bfloat16
+                    and type(lm_head.weight.data) is torch.Tensor
+                    and lm_head.weight.dtype == torch.bfloat16
+                    and not lhs.requires_grad
+                    and not lm_head.weight.requires_grad
+                    and not torch.compiler.is_compiling()
+                ):
+                    out_12bit = _get_sail_12bit_alloc()(
+                        lhs,
+                        lm_head.weight,
+                        out=(
+                            out
+                            if (out is not None and out.dtype == torch.bfloat16)
+                            else None
+                        ),
+                    )
+                    if out_12bit is not None:
+                        logits = out_12bit
+                        used_sail_12bit = True
+                if not used_sail_12bit:
+                    bf16_out = (
+                        out
+                        if (out is not None and out.dtype == lm_head.weight.dtype)
+                        else None
+                    )
+                    logits = sail_deepgemm_lm_head(lhs, lm_head.weight, out=bf16_out)
+                    if logits is None:
+                        if bf16_out is not None:
+                            logits = torch.matmul(lhs, lm_head.weight.T, out=bf16_out)
+                        else:
+                            logits = torch.matmul(lhs, lm_head.weight.T)
         else:
             # GGUF models
             # TODO: use weight_packed_linear for GGUF models

@@ -28,7 +28,7 @@ def main() -> None:
     hgcc = args.sdk / "bin/hgcc"
     if (
         not hgcc.is_file()
-        or not (include / "deep_gemm/impls/bf16_gemm_cute_free.cuh").is_file()
+        or not (include / "deep_gemm/impls/ppu0015_bf16_gemm_cute_free.cuh").is_file()
     ):
         parser.error("missing hgcc or matching PPU DeepGEMM headers")
 

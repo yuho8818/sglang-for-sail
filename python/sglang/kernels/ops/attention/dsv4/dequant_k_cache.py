@@ -267,7 +267,7 @@ def dequantize_k_cache_paged_v41(
         if num_tokens:
             _gather_uniform_fp8[(num_tokens,)](
                 quant_k_cache.view(torch.float8_e4m3fn),
-                page_table_1_flattened,
+                page_table_1_flattened.contiguous(),
                 out,
                 out.stride(0),
                 num_warps=4,
@@ -538,7 +538,7 @@ def _gather_uniform_fp8_to_e4m3(CACHE, IDS, OUT, STRIDE):
 
 @triton.jit
 def _gather_uniform_fp8(CACHE, IDS, OUT, STRIDE: tl.constexpr):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     index = tl.load(IDS + row).to(tl.int64)
     columns = tl.arange(0, 512)
     value = tl.load(CACHE + index * 512 + columns)

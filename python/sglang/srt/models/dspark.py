@@ -18,7 +18,10 @@ from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
 from sglang.srt.distributed.device_communicators.vocab_gather import make_vocab_gather
 from sglang.srt.environ import envs
 from sglang.srt.layers.linear import ReplicatedLinear
-from sglang.srt.layers.logits_processor import should_apply_lm_head_quant_method
+from sglang.srt.layers.logits_processor import (
+    sail_deepgemm_lm_head,
+    should_apply_lm_head_quant_method,
+)
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, layer_window_locs
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.dflash import DFlashDraftModel, DFlashMLAAttention
@@ -129,12 +132,6 @@ def project_through_lm_head(hidden: torch.Tensor, lm_head: nn.Module) -> torch.T
         return quant_method.apply(lm_head, hidden, None)
     weight = lm_head.weight
     dtype = get_spec().speculative_dspark_lm_head_dtype
-    if dtype is None and envs.SGLANG_OPT_PPU_DSV41_LARGE_BF16_LM_HEAD.get():
-        from sglang.kernels.ops.gemm.ppu_bf16_projection import try_large_lm_head
-
-        result = try_large_lm_head(hidden, weight, torch.bfloat16)
-        if result is not None:
-            return result
     if dtype is not None and weight.is_floating_point() and hidden.shape[0] > 0:
         if dtype == "fp8" and weight.shape[-1] % 16 == 0:
             return _fp8_lm_head_matmul(hidden, lm_head)
@@ -145,13 +142,11 @@ def project_through_lm_head(hidden: torch.Tensor, lm_head: nn.Module) -> torch.T
             and weight.shape[0] % 128 == 0
         ):
             return _mxfp8_lm_head_matmul(hidden, lm_head)
-    if dtype is None and envs.SGLANG_OPT_PPU_DSV41_BF16_LM_HEAD.get():
-        from sglang.kernels.ops.gemm.ppu_bf16_projection import try_ppu_bf16_lm_head
-
-        result = try_ppu_bf16_lm_head(hidden, weight, weight.dtype)
-        if result is not None:
-            return result
-    return torch.matmul(hidden.to(weight.dtype), weight.T)
+    hidden = hidden.to(weight.dtype)
+    logits = sail_deepgemm_lm_head(hidden, weight)
+    if logits is not None:
+        return logits
+    return torch.matmul(hidden, weight.T)
 
 
 class VocabShard(msgspec.Struct, frozen=True):

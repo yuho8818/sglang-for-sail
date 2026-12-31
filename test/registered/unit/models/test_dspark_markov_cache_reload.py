@@ -15,8 +15,11 @@ class TestDSparkMarkovCacheReload(CustomTestCase):
     def test_post_load_clears_cache_in_place(self):
         cache = Mock()
         stage = Mock()
+        stage.self_attn.draft_mega_rope = None
         model = SimpleNamespace(
-            markov_head=SimpleNamespace(_draft_w2_cache=cache), stages=[stage]
+            markov_head=SimpleNamespace(_draft_w2_cache=cache),
+            draft_expert_layout=None,
+            stages=[stage],
         )
 
         ds.DeepseekV4ForCausalLMDSpark.post_load_weights(model)
@@ -29,7 +32,7 @@ class TestDSparkMarkovCacheReload(CustomTestCase):
         guard = ds.DeepseekV4ForCausalLMDSpark._direct_weight_update_error.fget
         ordinary = ds.envs.SGLANG_EXPERIMENT_PPU_DSV41_DRAFT_MARKOV_W2_CACHE
         compact = ds.envs.SGLANG_EXPERIMENT_PPU_DSV41_DRAFT_MARKOV_W2_COMPACT_CACHE
-        model = SimpleNamespace(_opt_markov_w2_tp_shard=True)
+        model = SimpleNamespace(_opt_markov_w2_tp_shard=True, config=SimpleNamespace())
         for sail, ordinary_on, compact_on, expected in (
             (True, False, False, False),
             (True, True, False, True),

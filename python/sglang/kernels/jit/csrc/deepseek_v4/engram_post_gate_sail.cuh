@@ -165,10 +165,12 @@ __global__ __launch_bounds__(kBlockThreads) void engram_post_gate_kernel(const _
         const float kf = cast<float>(kvv[i]);
         const float qf = cast<float>(qv[i]);
         const float wf = cast<float>(wv[i]);
-        const float wgt = qf * wf;
-        sxx += xf * xf;
-        skk += kf * kf;
-        sdot += (xf * wgt) * kf;
+        // Non-contracted rounding matches the Triton gate (enable_fp_fusion=False);
+        // FMA contraction here drifts the BF16 output under cancellation.
+        const float wgt = __fmul_rn(qf, wf);
+        sxx = __fadd_rn(sxx, __fmul_rn(xf, xf));
+        skk = __fadd_rn(skk, __fmul_rn(kf, kf));
+        sdot = __fadd_rn(sdot, __fmul_rn(__fmul_rn(xf, wgt), kf));
       }
     }
     sxx = warp_sum(sxx);
@@ -192,9 +194,13 @@ __global__ __launch_bounds__(kBlockThreads) void engram_post_gate_kernel(const _
       sdot += red[(2 * kHC + h) * kWarps + w];
     }
     const float inv_d = 1.0f / static_cast<float>(dim);
-    const float rstd = rsqrtf(sxx * inv_d + p.eps) * rsqrtf(skk * inv_d + p.eps);
+    const float rstd =
+        rsqrtf(__fadd_rn(__fmul_rn(sxx, inv_d), p.eps)) * rsqrtf(__fadd_rn(__fmul_rn(skk, inv_d), p.eps));
     const float dot = sdot * rstd * rsqrtf(static_cast<float>(dim));
-    const float mag = sqrtf(fmaxf(fabsf(dot), p.clamp_value));
+    // fmaxf(NaN, clamp) returns the clamp, turning a NaN key/weight on an
+    // unmasked row into a finite gate; keep NaN like the torch reference.
+    const float abs_dot = fabsf(dot);
+    const float mag = sqrtf(isnan(abs_dot) ? abs_dot : fmaxf(abs_dot, p.clamp_value));
     const float signed_mag = copysignf(mag, dot);
     gates[h] = 1.0f / (1.0f + expf(-signed_mag));
   }
@@ -220,7 +226,7 @@ __global__ __launch_bounds__(kBlockThreads) void engram_post_gate_kernel(const _
         const float g = gates[h];
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-          ov[i] = cast<bf16_t>(cast<float>(xv[i]) + g * vf[i]);
+          ov[i] = cast<bf16_t>(__fadd_rn(cast<float>(xv[i]), __fmul_rn(g, vf[i])));
         }
       }
       ov.store(op);
@@ -249,7 +255,7 @@ struct EngramPostGateSail {
       Tensor out,
       const double eps,
       const double clamp_value,
-      const double image_token_id) {
+      const int64_t image_token_id) {
 #if defined(SGL_DSV4_ENGRAM_POST_GATE_SAIL_FAST_PATH)
     static_assert(SGL_CUDA_ARCH >= 890, "EngramPostGateSail targets SAIL sm89+");
     using namespace host;
@@ -305,20 +311,27 @@ struct EngramPostGateSail {
     const int64_t dim = D.unwrap();
     RuntimeCheck(tokens >= 0 && hc > 0 && dim > 0 && dim % 8 == 0, "engram post gate invalid shape");
     RuntimeCheck(hc <= 8, "fused engram post gate supports at most 8 hc streams");
-    RuntimeCheck(Xh.unwrap() == dim && Xt.unwrap() == hc * dim, "engram post gate x must be contiguous [T, hc, dim]");
-    RuntimeCheck(Yt.unwrap() == dim, "engram post gate y must be contiguous [T, dim]");
-    RuntimeCheck(Ph.unwrap() == 1 && Pt.unwrap() == hc, "engram post gate post must be contiguous [T, hc]");
+    // Contiguity like torch's: a singleton dimension's stride is irrelevant
+    // (e.g. a contiguous [1, hc, dim] slice may carry a larger leading stride).
     RuntimeCheck(
-        Ch.unwrap() == 1 && Cj.unwrap() == hc && Cp.unwrap() == hc * hc,
+        (hc == 1 || Xh.unwrap() == dim) && (tokens == 1 || Xt.unwrap() == hc * dim),
+        "engram post gate x must be contiguous [T, hc, dim]");
+    RuntimeCheck(tokens == 1 || Yt.unwrap() == dim, "engram post gate y must be contiguous [T, dim]");
+    RuntimeCheck(
+        (hc == 1 || Ph.unwrap() == 1) && (tokens == 1 || Pt.unwrap() == hc),
+        "engram post gate post must be contiguous [T, hc]");
+    RuntimeCheck(
+        (hc == 1 || (Ch.unwrap() == 1 && Cj.unwrap() == hc)) && (tokens == 1 || Cp.unwrap() == hc * hc),
         "engram post gate comb must be contiguous [T, hc, hc]");
     RuntimeCheck(
-        Kdim.unwrap() == (hc + 1) * dim && Kt.unwrap() == Kdim.unwrap(),
+        Kdim.unwrap() == (hc + 1) * dim && (tokens == 1 || Kt.unwrap() == Kdim.unwrap()),
         "engram post gate kv must be contiguous [T, (hc + 1) * dim]");
     RuntimeCheck(
-        Qhc.unwrap() == hc && Qd.unwrap() == dim && Qs.unwrap() == dim,
+        Qhc.unwrap() == hc && Qd.unwrap() == dim && (hc == 1 || Qs.unwrap() == dim),
         "engram post gate weights must be contiguous [hc, dim]");
     RuntimeCheck(
-        Oh.unwrap() == dim && O_t.unwrap() == hc * dim, "engram post gate out must be contiguous [T, hc, dim]");
+        (hc == 1 || Oh.unwrap() == dim) && (tokens == 1 || O_t.unwrap() == hc * dim),
+        "engram post gate out must be contiguous [T, hc, dim]");
     const bool have_ids = ids.numel() > 0;
     int64_t ids_i64 = 0;
     if (have_ids) {
@@ -347,7 +360,7 @@ struct EngramPostGateSail {
         .kw = static_cast<const bf16_t*>(kw.data_ptr()),
         .out = static_cast<bf16_t*>(out.data_ptr()),
         .ids = have_ids ? ids.data_ptr() : nullptr,
-        .image_id = static_cast<int64_t>(image_token_id),
+        .image_id = image_token_id,
         .dim = dim,
         .hc = hc,
         .eps = static_cast<float>(eps),

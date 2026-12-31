@@ -31,7 +31,11 @@ class TestDraftWvO(CustomTestCase):
         pair = [(name, w), ("mtp.0.attn.wo_a.scale", s)]
         for weights in (pair, pair[::-1]):
             seen = []
-            bf16 = list(_dequant_fp8_wo_a_streaming(weights, on_pair=lambda *pair: seen.append(pair)))
+            bf16 = list(
+                _dequant_fp8_wo_a_streaming(
+                    weights, on_pair=lambda *pair: seen.append(pair)
+                )
+            )
             self.assertEqual(len(seen), 1)
             self.assertEqual(seen[0][0], name)
             self.assertIs(seen[0][1], w)
@@ -112,7 +116,11 @@ class TestDraftWvO(CustomTestCase):
         if (
             get_platform().device_sm != 89
             or not getattr(mega, "NATIVE_FP8_CHANNELWISE_OUTPUT", False)
-            or not callable(getattr(getattr(deep_gemm, "experimental", None), "v41f_wv_o_proj", None))
+            or not callable(
+                getattr(
+                    getattr(deep_gemm, "experimental", None), "v41f_wv_o_proj", None
+                )
+            )
         ):
             self.skipTest("requires native MegaAttention and DeepGEMM Wv/O")
         torch.manual_seed(192131)
@@ -141,7 +149,7 @@ class TestDraftWvO(CustomTestCase):
             draft_mega_q_b=None,
             draft_mega_q_b_scale=None,
         )
-        self.assertTrue(retain_draft_wv(attn, a, sa))
+        self.assertTrue(retain_draft_wv(attn, a, sa, pack_mega=True))
         qb = torch.randn(32768, 1280, device=dev).to(fp8)
         qs = torch.rand(32768, 1, device=dev)
         attn.wq_b = SimpleNamespace(weight=qb.t(), weight_scale=qs)
@@ -165,7 +173,9 @@ class TestDraftWvO(CustomTestCase):
         self.assertIsNone(project_draft_mega_q_b(attn, activation[:-1]))
         packed_q = project_draft_mega_q_b(attn, activation)
         self.assertEqual(packed_q.shape, (rows, 32768))
-        ids = torch.arange(192, device=dev) + 256 * torch.arange(bs, device=dev)[:, None]
+        ids = (
+            torch.arange(192, device=dev) + 256 * torch.arange(bs, device=dev)[:, None]
+        )
         lengths = torch.full((rows,), 131, device=dev, dtype=torch.int32)
         core = object.__new__(DSV4AttnMetadata)
         core.swa_page_indices = ids.repeat_interleave(3, 0).to(torch.int32)
@@ -198,7 +208,9 @@ class TestDraftWvO(CustomTestCase):
             qr = q.clone()
             from sglang.kernels.ops.attention.dsv4 import fused_rope_inplace
 
-            fused_rope_inplace(qr[..., 448:], None, torch.complex(cos, sin), positions=pos)
+            fused_rope_inplace(
+                qr[..., 448:], None, torch.complex(cos, sin), positions=pos
+            )
             scores = (qr.to(fp8).float() @ kv.transpose(1, 2)) * backend.softmax_scale
             mask = torch.arange(192, device=dev)[None, :] >= lengths[:, None]
             scores.masked_fill_(mask[:, None, :], -torch.inf)
@@ -206,7 +218,13 @@ class TestDraftWvO(CustomTestCase):
             ctx = (scores - normalizer[..., None]).exp() @ kv
             tail = ctx[..., 448:].reshape(rows, 64, 32, 2)
             c, s = cos[pos, None, :], sin[pos, None, :]
-            rot = torch.stack((tail[..., 0] * c + tail[..., 1] * s, tail[..., 1] * c - tail[..., 0] * s), dim=-1)
+            rot = torch.stack(
+                (
+                    tail[..., 0] * c + tail[..., 1] * s,
+                    tail[..., 1] * c - tail[..., 0] * s,
+                ),
+                dim=-1,
+            )
             ctx[..., 448:] = rot.flatten(-2)
             wv = (a.float() * sa).view(8, 1024, 4096)
             projected = torch.einsum("mgk,grk->mgr", ctx.view(rows, 8, 4096), wv)

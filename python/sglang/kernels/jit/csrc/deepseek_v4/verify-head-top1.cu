@@ -1,5 +1,5 @@
 
-#include <deep_gemm/impls/bf16_gemm_cute_free.cuh>
+#include <deep_gemm/impls/ppu0015_bf16_gemm_cute_free.cuh>
 
 using namespace deep_gemm;
 using Normal = std::integral_constant<GemmType, GemmType::Normal>;
@@ -12,7 +12,8 @@ struct PartialTop1 : Stock::Epilogue {
     static __device__ __forceinline__ void store(
         int m_offset, int n_offset, int warp_row, int warp_col, int lane,
         float* output, int leading_dim, int rows, int columns,
-        const float (&accum)[kMmasPerWarpM][kMmasPerWarpN][kAccumPerThread]) {
+        const float (&accum)[kMmasPerWarpM][kMmasPerWarpN][kAccumPerThread],
+        const float*) {
         const int64_t dense_count = int64_t(rows) * leading_dim;
         const int64_t partial_count = int64_t(rows) * (columns / 80);
         if constexpr (Dynamic) {

@@ -27,9 +27,10 @@ def main() -> None:
             parser.error("install PPU DeepGEMM or pass --deepgemm-include")
         include = Path(spec.origin).resolve().parent / "include"
     hgcc = args.sdk / "bin/hgcc"
-    if not hgcc.is_file() or not (
-        include / "deep_gemm/impls/bf16_gemm_cute_free.cuh"
-    ).is_file():
+    if (
+        not hgcc.is_file()
+        or not (include / "deep_gemm/impls/ppu0015_bf16_gemm_cute_free.cuh").is_file()
+    ):
         parser.error("missing hgcc or matching PPU DeepGEMM headers")
 
     source = kernels / "jit/csrc/deepseek_v4/engram-wkv-row-cache.cu"

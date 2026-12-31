@@ -230,13 +230,16 @@ def sail_single_call_prenorm_supported() -> bool:
 
     The DeepGEMM helper treats a single FP32 weight tensor (instead of a
     ``(high, low)`` tuple) as a request for the one-call projection that also
-    emits the row square sums. That ABI is validated on SAIL SM89 (890) only.
-    ZW810E (SM80) is expected to support single-call prenorm, but this path has
-    not been validated on hardware, so SM80 stays on the compensated hi/lo
-    two-call projection.
+    emits the row square sums. That ABI is validated on SAIL SM89 (890) only and
+    is restricted to architecture major 8, matching the checked DeepGEMM API so
+    SM90/SM100 do not enter this path. ZW810E (SM80) is expected to support
+    single-call prenorm, but this path has not been validated on hardware, so
+    SM80 stays on the compensated hi/lo two-call projection.
     """
     platform = get_platform()
-    return platform.is_sail and platform.device_sm >= 89
+    return (
+        platform.is_sail and platform.device_sm // 10 == 8 and platform.device_sm >= 89
+    )
 
 
 # The target PPU DeepGEMM single-call prenorm kernel is JIT-built from an
@@ -2897,8 +2900,9 @@ def hc_mix_stats_sinkhorn_deepgemm(
         # is a platform isolation check, not an internal invariant.
         if not sail_single_call_prenorm_supported():
             raise ValueError(
-                "single-call FP32-weight prenorm requires SAIL device_sm >= 89; "
-                "pass the hi/lo (high, low) weight tuple instead."
+                "single-call FP32-weight prenorm requires SAIL architecture "
+                "major 8 (device_sm >= 89); pass the hi/lo (high, low) weight "
+                "tuple instead."
             )
         # N is derived from hc_mult and K from the actual input; the wheel only
         # dispatches N <= 32 with N % 8 == 0 and K % 64 == 0. Reject the rest
@@ -2907,10 +2911,19 @@ def hc_mix_stats_sinkhorn_deepgemm(
         if not sail_single_call_prenorm_shape_supported(mix, k):
             raise ValueError(
                 f"single-call TF32 prenorm cannot dispatch mix={mix}, k={k}: the "
-                "wheel requires mix <= 32, mix % 8 == 0 and k % 64 == 0; use the "
-                "hi/lo (high, low) weight tuple or fall back to Triton."
+                "wheel requires mix <= 32, mix % 8 == 0 and k % 64 == 0; "
+                "fall back to the Triton path."
             )
-        assert fn.dtype == torch.float32 and fn.shape == (mix, k) and fn.is_contiguous()
+        # Explicit raise (not assert): `python -O` strips asserts and a direct
+        # caller must not reach the kernel with an unusable weight.
+        if not (
+            fn.dtype == torch.float32 and fn.shape == (mix, k) and fn.is_contiguous()
+        ):
+            raise ValueError(
+                "single-call TF32 prenorm weight must be a contiguous FP32 "
+                f"tensor of shape ({mix}, {k}); got dtype={fn.dtype}, "
+                f"shape={tuple(fn.shape)}, contiguous={fn.is_contiguous()}."
+            )
         slices = 1
         mix_part = torch.empty((slices, m, mix), dtype=torch.float32, device=dev)
         sq = torch.empty((slices, m), dtype=torch.float32, device=dev)

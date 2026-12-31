@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, NamedTuple, Optional
 
 import torch
 
+from sglang.kernels.ops.layernorm.mhc_mega import mega_mhc_supports_shared_expert
 from sglang.kernels.ops.moe.dsv4 import mega_moe_pre_dispatch
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
@@ -59,6 +60,17 @@ logger = logging.getLogger(__name__)
 _MEGA_MOE_SYMM_BUFFER: dict = {}
 _is_hip = is_hip()
 _is_sail = is_sail()
+
+
+class DeferredSharedOutput(NamedTuple):
+    """Routed rows plus a replicated shared add deferred to the MegaMHC seam.
+
+    A lightweight carrier private to the MegaMoE deferral path; it deliberately
+    does not subclass MoEOutput/MergedMoEOutput so the transport's completion
+    path never mistakes a real MoE output for a deferred shared add."""
+
+    routed: torch.Tensor
+    shared: torch.Tensor
 
 
 def _use_amd_flydsl_mega_moe() -> bool:
@@ -406,12 +418,7 @@ def _supports_fp4_recv_stats() -> bool:
         return False
 
 
-class MhcExpertPair(NamedTuple):
-    routed: torch.Tensor
-    shared: torch.Tensor
-
-
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _prefill_shared_stream(device):
     return torch.cuda.Stream(device=device)
 
@@ -520,9 +527,8 @@ def forward_mega_moe(
     hidden_states: torch.Tensor,
     forward_batch: Optional[ForwardBatch] = None,
     input_ids_global: Optional[torch.Tensor] = None,
-    *,
-    defer_mhc_add: bool = False,
-) -> torch.Tensor | MhcExpertPair:
+    leave_output_sum: bool = False,
+) -> torch.Tensor | DeferredSharedOutput:
     if _use_amd_flydsl_mega_moe():
         from sglang.srt.layers.moe.mega_moe_flydsl import (
             forward_mega_moe as forward_flydsl_mega_moe,
@@ -558,6 +564,7 @@ def forward_mega_moe(
     else:
         mega_stream_ctx = nullcontext()
 
+    down_sms = envs.SGLANG_OPT_MEGA_MOE_SHARED_DOWN_SMS.get()
     use_ultra_ep = (
         _is_sail
         and getattr(moe.experts, "_ultra_ep_manager", None) is not None
@@ -585,7 +592,8 @@ def forward_mega_moe(
             if direct_input is not None:
                 with mega_stream_ctx:
                     routing = _stage_mega_gate(
-                        moe, hidden_states, forward_batch, input_ids_global, buf, False
+                        moe, hidden_states, forward_batch, input_ids_global, buf, False,
+                        shared_overlap=fork_mega_moe and not fused_shared,
                     )
                 prepared_gate = (buf, routing)
                 # Only in-buffer routing skips pre-dispatch and leaves the
@@ -664,6 +672,18 @@ def forward_mega_moe(
         with torch.cuda.stream(shared_stream):
             hidden_states.record_stream(shared_stream)
             shared_output = moe._forward_shared_experts(hidden_states)
+    elif (
+        _is_sail
+        and 0 < down_sms < 39
+        and fork_mega_moe
+        and not fused_shared
+        and moe.shared_experts_is_fp8
+        and forward_batch is not None
+        and forward_batch.forward_mode.is_target_verify()
+        and hidden_states.shape == (256, 5120)
+        and torch.cuda.get_device_properties(hidden_states.device).multi_processor_count == 39
+    ):
+        shared_output = moe._forward_shared_experts(hidden_states, down_sms=down_sms)
     else:
         shared_output = (
             None if fused_shared else moe._forward_shared_experts(
@@ -684,6 +704,7 @@ def forward_mega_moe(
             eplb_load_row=eplb_load_row,
             use_ultra_ep=use_ultra_ep,
             staged_shared=staged_shared,
+            shared_overlap=fork_mega_moe and not fused_shared,
             prepared_gate=prepared_gate,
         )
 
@@ -702,14 +723,13 @@ def forward_mega_moe(
 
     if shared_output is not None:
         if (
-            defer_mhc_add
-            and shared_output.shape == y.shape
-            and shared_output.dtype == y.dtype
-            and shared_output.device == y.device
-            and shared_output.is_contiguous()
-            and shared_output.data_ptr() % 16 == 0
+            leave_output_sum
+            and _is_sail
+            and envs.SGLANG_SAIL_OPT_DSV41_MEGA_MHC_SHARED_ADD.get()
+            and mega_mhc_supports_shared_expert()
         ):
-            return MhcExpertPair(y, shared_output)
+            # Defer the replicated shared add to the MegaMHC boundary seam.
+            return DeferredSharedOutput(y, shared_output)
         y.add_(shared_output)
     return y
 
@@ -1162,7 +1182,7 @@ def ppu_mega_moe_mxfp4_target(moe: DeepseekV2MoE, rows: int, device: torch.devic
     ):
         return None
     buf = _mega_moe_buffer(moe)
-    if rows > buf.num_max_tokens_per_rank:
+    if rows > min(buf.num_max_tokens_per_rank, buf.x.shape[0]):
         return None
     y_fp4 = buf.x[:rows]
     if y_fp4.dtype != torch.uint8 or not y_fp4.is_contiguous():
@@ -1243,8 +1263,23 @@ def mega_moe_input_target(
     )
 
 
+def _fp4_verify_batch_size(forward_batch, num_tokens: int) -> int:
+    # Use the common captured tier, never a rank-local live request count.
+    # Prefill and draft graphs can have the same number of rows.
+    if (
+        _is_sail
+        and get_is_capture_mode()
+        and forward_batch is not None
+        and forward_batch.forward_mode.is_target_verify()
+        and forward_batch.batch_size in (16, 32)
+        and num_tokens == 4 * forward_batch.batch_size
+    ):
+        return forward_batch.batch_size
+    return 0
+
+
 def _stage_mega_gate(
-    moe, hidden_states, forward_batch, input_ids_global, buf, use_ultra_ep
+    moe, hidden_states, forward_batch, input_ids_global, buf, use_ultra_ep, *, shared_overlap: bool
 ):
     if should_use_mega_gate(moe, hidden_states, forward_batch):
         import deep_gemm
@@ -1276,6 +1311,7 @@ def _stage_mega_gate(
                 input_ids_global,
                 gate_buf,
                 forward_batch,
+                shared_overlap=shared_overlap,
             )
     return None
 
@@ -1289,6 +1325,7 @@ def _run_mega_routed(
     eplb_load_row: Optional[torch.Tensor] = None,
     use_ultra_ep: bool = False,
     staged_shared=None,
+    shared_overlap: bool = False,
     prepared_gate=None,
 ) -> torch.Tensor:
     hidden_size = moe.config.hidden_size
@@ -1296,7 +1333,8 @@ def _run_mega_routed(
     if prepared_gate is None:
         buf = _mega_moe_buffer(moe, use_ultra_ep=use_ultra_ep)
         routing = _stage_mega_gate(
-            moe, hidden_states, forward_batch, input_ids_global, buf, use_ultra_ep
+            moe, hidden_states, forward_batch, input_ids_global, buf, use_ultra_ep,
+            shared_overlap=shared_overlap,
         )
     else:
         buf, routing = prepared_gate
@@ -1356,6 +1394,7 @@ def _run_mega_routed(
         eplb_load_row=eplb_load_row,
         use_ultra_ep=use_ultra_ep,
         staged_shared=staged_shared,
+        verify_batch_size=_fp4_verify_batch_size(forward_batch, num_tokens),
     )
 
 
@@ -1401,6 +1440,7 @@ def run_mega_routed_experts(
     eplb_load_row: Optional[torch.Tensor] = None,
     use_ultra_ep: bool = False,
     staged_shared=None,
+    verify_batch_size: int = 0,
 ) -> torch.Tensor:
     # Rows are this rank's tokens; the returned rows are fully combined.
     import deep_gemm
@@ -1682,6 +1722,14 @@ def run_mega_routed_experts(
         kernel_kwargs.update(preparation.kernel_kwargs)
     with _configure_mega_moe_deep_gemm_num_sms(deep_gemm):
         if _is_sail:
+            if (
+                verify_batch_size
+                and mma_type == "mxf4xmxf4"
+                and not use_ultra_ep
+                and staged_shared is None
+                and buf.group.size() == 64
+            ):
+                kernel_kwargs["verify_batch_size"] = verify_batch_size
             kernel_name = {
                 "mxf4xmxf4": "fp4_fp4_mega_moe",
                 "fp8xmxfp4": "fp8_fp4_mega_moe",

@@ -5,13 +5,13 @@ import os
 import unittest
 from contextlib import ExitStack
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
 from sglang.srt.arg_groups.engram_config import EngramConfig
 from sglang.srt.environ import envs
-from sglang.srt.layers.engram import EngramEmbedding
+from sglang.srt.layers.engram import Engram, EngramEmbedding
 from sglang.test.ci.ci_register import register_cpu_ci, register_ppu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -33,6 +33,38 @@ class _HostMemory:
 
 
 class TestEngramHostOptIn(CustomTestCase):
+    def test_host_gate_reuses_projection_and_preserves_post_fusion(self):
+        layer = Mock(image_token_id=None, _wkv_row_cache_enabled=False)
+        layer.embed.staged_by_scheduler = False
+        layer.embed._shared = True
+        layer.embed.mxfp4 = False
+        host_gate = layer.embed._host_opt.gate
+        x = SimpleNamespace(shape=(4,))
+        kv = object()
+        layer.wkv.return_value = (kv, None)
+        with (
+            envs.SGLANG_OPT_ENGRAM_HOST.override(True),
+            patch("sglang.srt.layers.engram._cuda_kernels", return_value=True),
+            patch("sglang.srt.layers.engram.fused_engram_post_gate") as post,
+            patch("sglang.srt.layers.engram.engram_gate") as fallback,
+        ):
+            args = (layer, x, object())
+            self.assertIs(Engram.forward(*args, input_ids=None), host_gate.return_value)
+            self.assertIs(host_gate.call_args.args[1], kv)
+            prepared = object()
+            out = Engram.forward(
+                *args, input_ids=None, prepared_kv=prepared, post_fusion=(1, 2, 3, 4)
+            )
+            self.assertIs(out, post.return_value)
+            self.assertIs(post.call_args.args[5], prepared)
+            host_gate.assert_called_once()
+            host_gate.return_value = None
+            out = Engram.forward(*args, input_ids=None, prepared_kv=prepared)
+            self.assertIs(out, fallback.return_value)
+            self.assertIs(fallback.call_args.args[1], prepared)
+            layer.embed_rows.assert_called_once()
+            layer.wkv.assert_called_once()
+
     def context(self, enabled, host, staging):
         stack = ExitStack()
         self.addCleanup(stack.close)

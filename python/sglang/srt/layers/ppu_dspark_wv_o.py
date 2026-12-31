@@ -2,16 +2,13 @@
 
 import torch
 from sglang.kernels.ops.quantization.fp8_kernel import sglang_per_token_quant_fp8
-from sglang.srt.layers.ppu_dsv41_deepgemm_wv_o import (
-    prepare_projection,
-    project_prepared,
-)
+from sglang.srt.layers.ppu_dsv41_deepgemm_wv_o import try_project
 
 # Three Draft rows per request. The SWA window stays 192 columns wide.
 DRAFT_MEGA_ROWS = (48, 96, 192, 384, 768)
 
 
-def retain_draft_wv(attn, weight, scale):
+def retain_draft_wv(attn, weight, scale, *, pack_mega=False):
     """Keep the checkpoint codes, not a requantized BF16 weight."""
     if (
         weight.shape != (8192, 4096)
@@ -31,7 +28,7 @@ def retain_draft_wv(attn, weight, scale):
         # Existing captured graphs must continue reading the same addresses.
         attn.draft_wv_fp8.copy_(weight.reshape(8, 1024, 4096))
         attn.draft_wv_scale.copy_(scale.reshape(8, 1024, 1))
-    if getattr(attn, "draft_mega_rope", None) is not None:
+    if pack_mega:
         from sglang.srt.layers.attention.deepseek_v4_mega_backend import (
             interleave_output_columns,
         )
@@ -57,15 +54,15 @@ def try_draft_wv_o(attn, context):
         or not 0 < context.shape[0] <= 262143
     ):
         return None
-    projection = prepare_projection(
-        attn, context.device, attn.draft_wv_fp8, attn.draft_wv_scale
-    )
-    if projection is None:
-        return None
     m = context.shape[0]
     x, sx = sglang_per_token_quant_fp8(context.view(m * 8, 4096))
-    projected = project_prepared(x.view(m, 8, 4096), sx.view(m, 8, 1), projection)
-    return None if projected is None else projected.tensor
+    return try_project(
+        attn,
+        x.view(m, 8, 4096),
+        sx.view(m, 8, 1),
+        attn.draft_wv_fp8,
+        attn.draft_wv_scale,
+    )
 
 
 def draft_mega_attention(q, kv, indices, lengths, positions, rope, sink, scale):
@@ -115,11 +112,6 @@ def try_draft_mega_wv_o(attn, backend, pool, q, positions, sink):
 
     if not getattr(mega, "NATIVE_FP8_CHANNELWISE_OUTPUT", False):
         return None
-    projection = prepare_projection(
-        attn, q.device, attn.draft_mega_wv, attn.draft_wv_scale
-    )
-    if projection is None:
-        return None
     from sglang.srt.layers.attention.deepseek_v4_backend import DSV4AttnMetadata
 
     core = backend.forward_metadata.core_attn_metadata
@@ -157,8 +149,7 @@ def try_draft_mega_wv_o(attn, backend, pool, q, positions, sink):
         sink,
         backend.softmax_scale,
     )
-    projected = project_prepared(x, sx, projection)
-    return None if projected is None else projected.tensor
+    return try_project(attn, x, sx, attn.draft_mega_wv, attn.draft_wv_scale)
 
 
 def refresh_draft_mega_q_b(attn):

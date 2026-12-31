@@ -13,13 +13,13 @@ from sglang.kernels.ops.attention.dsv4.attn_metadata_kernels import (
 )
 from sglang.kernels.ops.quantization.mxfp8_amd_gfx95 import Mxfp8Activation
 from sglang.srt.layers.attention import deepseek_v4_backend
-from sglang.srt.layers.attention.dsv4 import sparse_prefill_utils
 from sglang.srt.layers.attention.deepseek_v4_backend import (
     SWA_WINDOW,
     DeepseekV4AttnBackend,
     DSV4Metadata,
     late_layer_whole_extend,
 )
+from sglang.srt.layers.attention.dsv4 import sparse_prefill_utils
 from sglang.srt.model_executor import forward_batch_info
 from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig, PhaseConfig
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -139,6 +139,8 @@ class TestNativeFp8SparsePrefillTail(CustomTestCase):
                     late_layer_tail=SimpleNamespace(
                         extend_seq_lens=torch.tensor(tail_lens, dtype=torch.int32),
                         extend_seq_lens_cpu=tail_lens,
+                        cp_metadata=None,
+                        scatter_indices=None,
                     ),
                     sparse_prefill_cache=None,
                 )
@@ -157,7 +159,7 @@ class TestNativeFp8SparsePrefillTail(CustomTestCase):
                     patch.object(
                         deepseek_v4_backend,
                         "get_platform",
-                        return_value=SimpleNamespace(is_sm120=False),
+                        return_value=SimpleNamespace(is_sm120=False, is_sail=True),
                     ),
                     deepseek_v4_backend.envs.SGLANG_OPT_FLASHMLA_SPARSE_PREFILL.override(
                         False

@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 import torch
+
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
@@ -46,3 +47,9 @@ def test_compact_swa(helpers):
     assert compact.numel() == 11
     assert (inverse[~valid] == -1).all()
     assert torch.equal(compact[inverse[valid].long()], slots[valid])
+
+
+if __name__ == "__main__":
+    import sys
+
+    sys.exit(pytest.main([__file__, "-v"]))

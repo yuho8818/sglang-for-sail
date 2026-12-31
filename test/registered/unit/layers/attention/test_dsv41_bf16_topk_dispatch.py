@@ -59,6 +59,7 @@ def test_release_paged_api_uses_one_fused_or_legacy_wheel_entry(
             "topk_page_transform",
             "try_fused_ppu_page_transform",
             "_fused_page_layout_supported",
+            "_use_wheel",
         },
         {
             "_wheel_available": lambda: True,
@@ -93,6 +94,37 @@ def test_release_paged_api_uses_one_fused_or_legacy_wheel_entry(
         fused.assert_not_called()
         align.assert_not_called()
         legacy.assert_called_once()
+
+
+@pytest.mark.parametrize("k", [1025, 2048])
+def test_810e_unsupported_bucket_skips_both_wheel_entries(k):
+    lookup = Mock()
+    fallback = Mock()
+    ns = _load_functions(
+        "kernels/ops/attention/deep_select.py",
+        {"topk_page_transform", "try_fused_ppu_page_transform", "_use_wheel"},
+        {
+            "_wheel_available": lambda: True,
+            "current_arch": lambda: SimpleNamespace(
+                is_sm=lambda a, b: (a, b) == (8, 0)
+            ),
+            "_wheel_fused_page_transform": lookup,
+            "is_deep_select_supported": lambda: False,
+            "_paged_fp32": fallback,
+        },
+    )
+    scores = torch.empty((1, 2048), dtype=torch.bfloat16)
+    pages = torch.zeros((1, 256), dtype=torch.int32)
+    assert (
+        ns["try_fused_ppu_page_transform"](scores, k, page_table=pages, page_size=8)
+        is None
+    )
+    assert (
+        ns["topk_page_transform"](scores, k, page_table=pages, page_size=8)
+        is fallback.return_value
+    )
+    lookup.assert_not_called()
+    fallback.assert_called_once()
 
 
 @pytest.mark.parametrize(
@@ -157,3 +189,7 @@ def test_dsv41_dispatch_prefers_wheel_and_only_opts_into_v2_without_it(
     assert sparse.call_count == (not wheel_available and not opt_in)
     if not use_v2:
         assert wheel.topk.call_args.kwargs["output_idx_offset"] is offsets
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__]))

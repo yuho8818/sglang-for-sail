@@ -24,8 +24,14 @@ import numpy as np
 import torch
 from torch import nn
 
-from sglang.kernels.ops.communication.engram_gather_peer import engram_gather_peer
-from sglang.kernels.ops.embeddings.engram_gate import fused_engram_gate
+from sglang.kernels.ops.communication.engram_gather_peer import (
+    engram_gather_peer,
+    engram_gather_peer_fp8,
+)
+from sglang.kernels.ops.embeddings.engram_gate import (
+    fused_engram_gate,
+    fused_engram_post_gate,
+)
 from sglang.kernels.ops.embeddings.engram_gather import (
     engram_gather,
     engram_rows_to_token_major,
@@ -69,9 +75,11 @@ from sglang.srt.layers.dp_attention import (
 )
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.unquant import try_ppu_engram_wkv_bf16
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.managers.req_types import MM_PAD_SHIFT_VALUE
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.breakable_cuda_graph import (
     eager_on_graph,
 )
@@ -89,6 +97,7 @@ from sglang.srt.runtime_context import (
     get_serving,
 )
 from sglang.srt.utils import is_cuda, is_gfx95_supported, is_hip
+from sglang.srt.utils.device import get_device_sm, is_sail
 
 logger = logging.getLogger(__name__)
 
@@ -959,8 +968,8 @@ class _PeerShards:
         assert starts[0] == 0 and starts[:world] == sorted(starts[:world]), starts
         device = torch.device("cuda", self.device_id)
         self._static_starts = tuple(starts) if world == 8 else None
-        self._fp8_scale_aligned = all(ptr % 8 == 0 for ptr in s_bias)
         self._aligned_payload = all(ptr % 16 == 0 for ptr in w_bias)
+        self._aligned_scales = all(ptr % 8 == 0 for ptr in s_bias)
         self.w_bias = torch.tensor(w_bias, dtype=torch.int64, device=device)
         self.s_bias = torch.tensor(s_bias, dtype=torch.int64, device=device)
         self.starts = torch.tensor(starts, dtype=torch.int64, device=device)
@@ -1030,6 +1039,7 @@ class _PeerShards:
             FP8_BLOCK_SIZE,
             mxfp4=self.mxfp4,
             aligned_payload=self._aligned_payload,
+            aligned_scales=self._aligned_scales,
             static_starts=self._static_starts,
         )
         return out.view(*indices.shape, self.dim)
@@ -1041,6 +1051,8 @@ _peer_prefetch_streams: dict[torch.device, torch.cuda.Stream] = {}
 def prefetch_engram_peer_rows(
     engrams: list[Optional["Engram"]],
     hash_ids: Optional[torch.Tensor],
+    forward_batch: Optional[ForwardBatch] = None,
+    hidden_states: Optional[torch.Tensor] = None,
 ) -> None:
     if (
         not torch.cuda.is_available()
@@ -1057,8 +1069,16 @@ def prefetch_engram_peer_rows(
             continue
         peer = getattr(layer.embed, "peer", None)
         if type(peer) is _PeerShards and peer.ready:
-            if envs.SGLANG_OPT_PPU_ENGRAM_PEER_FP8_WKV.get() and layer._peer_fp8_ok(
-                hash_ids[:, layer.layer_hash_index]
+            # Leave rows on the peer for the fused FP8 path. A pending BF16
+            # prefetch, graph replay and other unsupported layouts stay unchanged.
+            if (
+                envs.SGLANG_OPT_PPU_ENGRAM_PEER_FP8_WKV.get()
+                and hidden_states is not None
+                and hidden_states.dtype == torch.bfloat16
+                and hidden_states.shape[0] == hash_ids.shape[0]
+                and layer._can_peer_fp8_wkv(
+                    hash_ids[:, layer.layer_hash_index], forward_batch
+                )
             ):
                 continue
             layers.append((peer, layer.layer_hash_index))
@@ -1505,6 +1525,41 @@ class EngramEmbedding(nn.Module):
             return self.weight.data_ptr(), self.scale.data_ptr()
         return self._host_table_ptrs
 
+    def initialize_dummy_parameters(
+        self, *, low: float, high: float, seed: int
+    ) -> tuple[nn.Parameter, ...]:
+        """Initialize local host rows and return the parameters handled here."""
+        if self.host_table is None:
+            return ()
+
+        # Like checkpoint loading, each rank owns only its rows of the shared
+        # mapping. Other host layouts already hold just this rank's shard.
+        rows = (
+            slice(self.row_start, self.row_start + self.rows)
+            if self._shared
+            else slice(None)
+        )
+        if not self.mxfp4:
+            # FP8 has no uniform_ kernel. Reuse at most 8 MiB of FP16 scratch
+            # and cast directly into the destination, even for a 90+ GiB table.
+            weight = self.weight[rows].view(-1)
+            generator = torch.Generator(device="cpu").manual_seed(seed)
+            chunk_size = 4 * 1024 * 1024
+            scratch = torch.empty(
+                min(weight.numel(), chunk_size), dtype=torch.float16, device="cpu"
+            )
+            for start in range(0, weight.numel(), chunk_size):
+                dst = weight[start : start + chunk_size]
+                values = scratch[: dst.numel()].uniform_(low, high, generator=generator)
+                dst.copy_(values)
+
+        # E8M0 byte 127 encodes a neutral block scale of 1.
+        self.scale[rows].view(torch.uint8).fill_(127)
+        if self._shared:
+            # DummyModelLoader does not run the checkpoint finish_load barrier.
+            self.host_table.group.barrier()
+        return self.weight, self.scale
+
     def _load_rows(self, param: nn.Parameter, loaded_weight: torch.Tensor):
         rows = slice(self.row_start, self.row_start + self.rows)
         dst = param.data[rows] if self._shared else param.data
@@ -1902,24 +1957,32 @@ def engram_gate(
     return out
 
 
+def _engram_wkv_fast_path_blocked(layer: nn.Module) -> bool:
+    """Whether the WKV projection must run through ``layer(...)``.
+
+    Hooks and profiler/NVTX instrumentation observe the module call; bypassing
+    it would drop forward/pre-forward hooks and GEMM ranges.
+    """
+    if (
+        getattr(layer, "_forward_hooks", None)
+        or getattr(layer, "_forward_pre_hooks", None)
+        or torch.autograd._profiler_enabled()
+        or envs.SGLANG_PROFILE_NVTX.get()
+    ):
+        return True
+    from sglang.srt.layers import linear as linear_layers
+
+    return bool(getattr(linear_layers, "SGLANG_PROFILE_NVTX", False))
+
+
 class _PPUEngramWKV(ReplicatedLinear):
-    """DeepGEMM for the measured 1017 BF16 projection; keep other paths native."""
+    """Use the upstream BF16 projection and retain normal layer dispatch."""
 
     def forward(self, x: torch.Tensor):
-        from sglang.srt.layers.quantization import unquant
-
-        if (
-            not torch.compiler.is_compiling()
-            and type(self.quant_method) is unquant.UnquantizedLinearMethod
-            and x.ndim == 2
-            and (1 <= x.shape[0] <= 512 or x.shape[0] >= 1024)
-            and x.shape[1] == 6144
-            and self.weight.shape == (25600, 6144)
-            and self.bias is None
+        if not torch.compiler.is_compiling() and not _engram_wkv_fast_path_blocked(
+            self
         ):
-            from sglang.kernels.ops.gemm.ppu_bf16_projection import try_bf16_projection
-
-            out = try_bf16_projection(x, self.weight, torch.bfloat16)
+            out = try_ppu_engram_wkv_bf16(self, x)
             if out is not None:
                 return out, None
         return super().forward(x)
@@ -1956,7 +2019,7 @@ class Engram(nn.Module):
         n_hash_cols = (layout.max_ngram_size - 1) * layout.n_heads
         wkv_cls = (
             _PPUEngramWKV
-            if envs.SGLANG_OPT_PPU_ENGRAM_WKV_BF16.get()
+            if envs.SGLANG_SAIL_OPT_DSV41_ENGRAM_BF16_DEEPGEMM.get()
             else ReplicatedLinear
         )
         self.wkv = wkv_cls(
@@ -1969,57 +2032,61 @@ class Engram(nn.Module):
         self.q_weight = nn.Parameter(torch.ones(hc_mult, dim), requires_grad=False)
         self.k_weight = nn.Parameter(torch.ones(hc_mult, dim), requires_grad=False)
 
-    def _peer_fp8_ok(self, ids):
-        from sglang.srt.layers.quantization.w8a8_fp8 import W8A8Fp8LinearMethod
-        from sglang.srt.utils.device import get_device_sm, is_sail
-
-        peer = self.embed.peer
-        return (
-            type(peer) is _PeerShards
-            and peer.ready
-            and not peer.mxfp4
-            and peer.dim == 256
-            and FP8_BLOCK_SIZE == 32
-            and peer._aligned_payload
-            and peer._fp8_scale_aligned
-            and peer._static_starts is not None
-            and peer._prefetched is None
-            and not self.embed._int8_payload
-            and not self.embed._per_channel_scale
-            and not self.embed.staged_by_scheduler
-            and type(self.wkv.quant_method) is W8A8Fp8LinearMethod
-            and self.wkv.bias is None
-            and ids.ndim == 2
-            and ids.shape[1] == 24
-            and ids.stride(1) == 1
-            and ids.dtype in (torch.int32, torch.int64)
-            and ids.device == peer.w_bias.device
-            and not torch.is_grad_enabled()
-            and is_sail()
-            and get_device_sm() == 89
-            and not torch.cuda.is_current_stream_capturing()
-        )
-
-    def peer_fp8_wkv(self, ids, batch):
+    def _can_peer_fp8_wkv(
+        self, ids: torch.Tensor, batch: Optional[ForwardBatch]
+    ) -> bool:
         if (
-            not envs.SGLANG_OPT_PPU_ENGRAM_PEER_FP8_WKV.get()
-            or batch is None
-            or not batch.forward_mode.is_extend_without_speculative()
-            or batch.engram_staged_rows is not None
-            or getattr(batch, "attn_cp_metadata", None) is not None
+            batch is None
+            or ids.ndim != 2
             or ids.shape[0] == 0
+            or ids.shape[1] != 24
             or torch.compiler.is_compiling()
-            or is_in_breakable_cuda_graph()
-            or not self._peer_fp8_ok(ids)
         ):
-            return None
-        from sglang.kernels.ops.communication.engram_gather_peer import (
-            engram_gather_peer_fp8,
-        )
-
+            return False
         peer = self.embed.peer
-        q, sf = engram_gather_peer_fp8(ids, peer.w_bias, peer.s_bias, peer._static_starts)
-        return self.wkv.quant_method.apply(self.wkv, (q, sf, torch.bfloat16), None)
+        if (
+            type(peer) is not _PeerShards
+            or not peer.ready
+            or peer._static_starts is None
+            or not peer._aligned_payload
+            or not peer._aligned_scales
+            or peer._prefetched is not None
+            or peer.mxfp4
+            or peer.dim != 256
+            or FP8_BLOCK_SIZE != 32
+            or self.embed._int8_payload
+            or self.embed._per_channel_scale
+            or self.embed.staged_by_scheduler
+            or batch.engram_staged_rows is not None
+            or batch.attn_cp_metadata is not None
+            or batch.forward_mode not in (ForwardMode.EXTEND, ForwardMode.MIXED)
+            or ids.dtype not in (torch.int32, torch.int64)
+            or ids.stride(1) != 1
+            or ids.device != peer.w_bias.device
+            or not is_sail()
+            or not is_cuda()
+            or get_device_sm() != 89
+            or torch.is_grad_enabled()
+            or is_in_breakable_cuda_graph()
+            or torch.cuda.is_current_stream_capturing()
+            or _engram_wkv_fast_path_blocked(self.embed)
+            or _engram_wkv_fast_path_blocked(self.wkv)
+        ):
+            return False
+        from sglang.srt.layers.quantization.fp8_utils import is_per_token_fp8_linear
+        from sglang.srt.layers.quantization.w8a8_fp8 import W8A8Fp8LinearMethod
+
+        if (
+            type(self.wkv) not in (ReplicatedLinear, _PPUEngramWKV)
+            or type(self.wkv.quant_method) is not W8A8Fp8LinearMethod
+            or not self.wkv.quant_method.quantization_config.is_checkpoint_fp8_serialized
+            or self.wkv.bias is not None
+            or not is_per_token_fp8_linear(self.wkv)
+            or self.wkv.weight.device != ids.device
+            or self.wkv.weight.shape[0] != 6144
+        ):
+            return False
+        return True
 
     def forward(
         self,
@@ -2030,11 +2097,25 @@ class Engram(nn.Module):
         input_ids: torch.Tensor,
         cp_all_tokens: bool = False,
         prepared_kv: Optional[torch.Tensor] = None,
+        post_fusion: Optional[tuple] = None,
     ) -> torch.Tensor:
         """x [T, hc_mult, dim]; hash_ids [T, n_hash_cols] and input_ids [T] for this
-        layer."""
-        if prepared_kv is None and not cp_all_tokens and x.dtype == torch.bfloat16:
-            prepared_kv = self.peer_fp8_wkv(hash_ids, forward_batch)
+        layer. With ``post_fusion``, x is the pre-post residual and the carried
+        mHC update (y, shared, post_mix, comb) folds into the gate on SAIL."""
+        if (
+            prepared_kv is None
+            and not torch.compiler.is_compiling()
+            and envs.SGLANG_OPT_PPU_ENGRAM_PEER_FP8_WKV.get()
+            and not cp_all_tokens
+            and x.dtype == torch.bfloat16
+            and x.shape[0] == hash_ids.shape[0]
+            and self._can_peer_fp8_wkv(hash_ids, forward_batch)
+        ):
+            peer = self.embed.peer
+            q, scale = engram_gather_peer_fp8(
+                hash_ids, peer.w_bias, peer.s_bias, peer._static_starts
+            )
+            prepared_kv, _ = self.wkv((q, scale, torch.bfloat16))
         if prepared_kv is None:
             # The lookup runs first even for an idle DP-attention batch: under DP
             # attention it is a collective every rank has to join.
@@ -2060,9 +2141,26 @@ class Engram(nn.Module):
             if kv is None:
                 kv, _ = self.wkv(activation)
         else:
-            kv = prepared_kv
             if x.shape[0] == 0:
                 return x
+            kv = prepared_kv
+        image_ids = input_ids if self.image_token_id is not None else None
+        if post_fusion is not None:
+            y, shared, post_mix, comb = post_fusion
+            return fused_engram_post_gate(
+                x,
+                y,
+                shared,
+                post_mix,
+                comb,
+                kv,
+                self.q_weight,
+                self.k_weight,
+                self.eps,
+                self.clamp_value,
+                image_ids,
+                self.image_token_id,
+            )
         if (
             envs.SGLANG_OPT_ENGRAM_HOST.get()
             and self.embed._shared
@@ -2075,7 +2173,6 @@ class Engram(nn.Module):
             )
             if out is not None:
                 return out
-        image_ids = input_ids if self.image_token_id is not None else None
         return engram_gate(
             x,
             kv,
@@ -2094,6 +2191,7 @@ class Engram(nn.Module):
             type(peer) is _PeerShards
             and peer.ready
             and isinstance(self.wkv, _PPUEngramWKV)
+            and not _engram_wkv_fast_path_blocked(self.wkv)
         )
 
     def project_lookahead_wkv(self, activation):
@@ -2103,6 +2201,7 @@ class Engram(nn.Module):
             os.environ.get("SGLANG_EXPERIMENT_PPU_DSV41_SECOND_ENGRAM_WKV_SPLIT", "1")
             == "1"
             and type(self.wkv) is _PPUEngramWKV
+            and not _engram_wkv_fast_path_blocked(self.wkv)
             and type(self.wkv.quant_method) is unquant.UnquantizedLinearMethod
             and self.wkv.bias is None
             and activation.shape == (256, 6144)
@@ -2143,6 +2242,7 @@ class Engram(nn.Module):
             or not self.embed.peer.ready
             or self.embed.lookup != EngramLookup.PEER_READ
             or type(self.wkv) is not _PPUEngramWKV
+            or _engram_wkv_fast_path_blocked(self.wkv)
             or type(self.wkv.quant_method) is not unquant.UnquantizedLinearMethod
             or self.wkv.bias is not None
             or self.image_token_id is not None

@@ -3,6 +3,7 @@
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
+#include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/utils.cuh>
 
 #include <cstdint>
@@ -109,7 +110,7 @@ struct PhysicalBlockUnion {
     TensorMatcher({1024, 2048}).with_dtype<int32_t>().with_device(dev).verify(inverse);
     TensorMatcher({1024, 1}).with_dtype<int32_t>().with_device(dev).verify(group_lengths);
     CHECK_HOST(pool_blocks > 0 && pool_blocks <= INT32_MAX);
-    RuntimeDeviceCheck(cudaFuncSetAttribute(build, cudaFuncAttributeMaxDynamicSharedMemorySize, kSharedBytes));
+    host::runtime::set_max_dynamic_smem_per_device<build>(dev.unwrap(), kSharedBytes);
     LaunchKernel(256, kThreads, dev.unwrap(), kSharedBytes)(
         build,
         static_cast<const int*>(blocks.data_ptr()),

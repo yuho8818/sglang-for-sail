@@ -1784,14 +1784,39 @@ class DeepseekV4AttnBackend(
                 )
         else:
             raise ValueError(f"Unsupported indexer {compress_ratio = }")
+        sail_schedule_indices = None
         if is_sail() and request_indices is not None:
             if (
                 request_indices.ndim != 1
                 or request_indices.numel() != c_seq_lens.numel()
             ):
                 raise ValueError("Indexer request owners must match query rows")
-            request_indices = request_indices.to(torch.int32).contiguous()
-            c_seq_lens = c_seq_lens.masked_fill(request_indices < 0, 0)
+            use_sail_fuse = (
+                getattr(get_platform(), "is_sail", False)
+                and getattr(get_platform(), "device_sm", 0) >= 89
+                and isinstance(c_seq_lens, getattr(torch, "Tensor", ()))
+                and isinstance(request_indices, getattr(torch, "Tensor", ()))
+                and c_seq_lens.is_cuda
+                and request_indices.is_cuda
+            )
+            if use_sail_fuse:
+                from sglang.srt.environ import envs as _envs
+
+                use_sail_fuse = _envs.SGLANG_OPT_SAIL_DSV4_VERIFY_META_FUSE.get()
+            if use_sail_fuse:
+                from sglang.kernels.ops.attention.dsv4.sail_verify_meta import (
+                    sail_prepare_indexer_rows,
+                )
+
+                c_seq_lens, request_indices, sail_schedule_indices = (
+                    sail_prepare_indexer_rows(
+                        compressed_seq_lens=c_seq_lens,
+                        request_indices=request_indices,
+                    )
+                )
+            else:
+                request_indices = request_indices.to(torch.int32).contiguous()
+                c_seq_lens = c_seq_lens.masked_fill(request_indices < 0, 0)
         # PPU metadata dispatch uses the stored Q width; its planner receives
         # logical D after the packed format is resolved in the SAIL adapter.
         query_head_dim = self.index_head_dim
@@ -1821,6 +1846,7 @@ class DeepseekV4AttnBackend(
                 not is_sail() and compress_ratio != 4 and deep_gemm_paged_varlen()
             ),
             request_indices=request_indices if is_sail() else None,
+            sail_schedule_indices=sail_schedule_indices,
             build_paged_mqa_logits_metadata=build_paged_mqa_logits_metadata,
             q_dtype=(
                 torch.int8
@@ -1941,33 +1967,35 @@ class DeepseekV4AttnBackend(
                 num_tokens=num_write_tokens, local_index=cp_metadata.local_index
             )
             core_attn_metadata.init_flashmla_related(is_prefill=True)
-        indexer_request_indices = req_pool_indices_repeated
-        if is_sail():
-            if indexer_request_indices.numel() > num_tokens:
-                row_ids = torch.arange(
-                    indexer_request_indices.numel(),
-                    device=indexer_request_indices.device,
-                )
-                indexer_request_indices = torch.where(
-                    row_ids < num_tokens, indexer_request_indices, -row_ids - 1
-                )
-            if cp_active:
-                cp_index = cp_metadata.local_index
-                if cp_index is None:
-                    cp_index = slice(
-                        get_parallel().attn_cp_rank, None, get_parallel().attn_cp_size
+        indexer_metadata = None
+        if need_compress and self.has_c4:
+            indexer_request_indices = req_pool_indices_repeated
+            if is_sail():
+                if indexer_request_indices.numel() > num_tokens:
+                    row_ids = torch.arange(
+                        indexer_request_indices.numel(),
+                        device=indexer_request_indices.device,
                     )
-                indexer_request_indices = indexer_request_indices[cp_index].contiguous()
-        indexer_metadata = (
-            self.init_forward_metadata_indexer(
+                    indexer_request_indices = torch.where(
+                        row_ids < num_tokens, indexer_request_indices, -row_ids - 1
+                    )
+                if cp_active:
+                    cp_index = cp_metadata.local_index
+                    if cp_index is None:
+                        cp_index = slice(
+                            get_parallel().attn_cp_rank,
+                            None,
+                            get_parallel().attn_cp_size,
+                        )
+                    indexer_request_indices = indexer_request_indices[
+                        cp_index
+                    ].contiguous()
+            indexer_metadata = self.init_forward_metadata_indexer(
                 core_attn_metadata,
                 request_indices=indexer_request_indices,
                 use_prefill_cuda_graph=use_prefill_cuda_graph,
                 build_paged_mqa_logits_metadata=build_paged_mqa_logits_metadata,
             )
-            if need_compress and self.has_c4
-            else None
-        )
         if not need_compress:
             create = _create_dummy_paged_compress_data
         else:
@@ -2588,6 +2616,7 @@ class DeepseekV4AttnBackend(
         assert extend_seq_lens is not None
 
         is_ragged = raw_metadata.verify_lens is not None
+        fused_indexer_request_indices = None
         if is_ragged:
             seq_lens = seq_lens + extend_seq_lens
             num_q_tokens = raw_metadata.total_verify_tokens
@@ -2603,31 +2632,56 @@ class DeepseekV4AttnBackend(
                 )
             )
         else:
-            seq_lens = seq_lens + self.speculative_num_draft_tokens
             num_q_tokens = num_draft_tokens * bs
-            seq_lens_casual, req_pool_indices_repeated = (
-                self.expand_extend_with_same_length(
-                    bs=bs,
-                    qo_len=num_draft_tokens,
-                    seq_lens=seq_lens,
+            if (
+                get_platform().is_sail
+                and get_platform().device_sm >= 89
+                and envs.SGLANG_OPT_SAIL_DSV4_VERIFY_META_FUSE.get()
+                and raw_metadata.seq_lens.is_cuda
+                and req_pool_indices.is_cuda
+            ):
+                from sglang.kernels.ops.attention.dsv4.sail_verify_meta import (
+                    sail_uniform_verify_layout,
+                )
+
+                (
+                    seq_lens,
+                    seq_lens_casual,
+                    req_pool_indices_repeated,
+                    fused_indexer_request_indices,
+                ) = sail_uniform_verify_layout(
+                    seq_lens=raw_metadata.seq_lens,
                     req_pool_indices=req_pool_indices,
+                    qo_len=num_draft_tokens,
+                    draft_tokens=self.speculative_num_draft_tokens,
+                    num_tokens=num_q_tokens,
+                    total_rows=out_cache_loc.shape[0],
                 )
-            )
-            # Attention-TP padding may add a partial verify block. Use the same
-            # dummy rows as ragged/prefill expansion, keeping num_q_tokens logical
-            # so compressors do not consume the padding as real request tokens.
-            pad_size = out_cache_loc.shape[0] - num_q_tokens
-            assert pad_size >= 0
-            if pad_size:
-                seq_lens_casual = torch.nn.functional.pad(
-                    seq_lens_casual, (0, pad_size), value=1
-                )
-                req_pool_indices_repeated = torch.cat(
-                    (
-                        req_pool_indices_repeated,
-                        req_pool_indices_repeated[-1:].expand(pad_size),
+            else:
+                seq_lens = seq_lens + self.speculative_num_draft_tokens
+                seq_lens_casual, req_pool_indices_repeated = (
+                    self.expand_extend_with_same_length(
+                        bs=bs,
+                        qo_len=num_draft_tokens,
+                        seq_lens=seq_lens,
+                        req_pool_indices=req_pool_indices,
                     )
                 )
+                # Attention-TP padding may add a partial verify block. Use the same
+                # dummy rows as ragged/prefill expansion, keeping num_q_tokens logical
+                # so compressors do not consume the padding as real request tokens.
+                pad_size = out_cache_loc.shape[0] - num_q_tokens
+                assert pad_size >= 0
+                if pad_size:
+                    seq_lens_casual = torch.nn.functional.pad(
+                        seq_lens_casual, (0, pad_size), value=1
+                    )
+                    req_pool_indices_repeated = torch.cat(
+                        (
+                            req_pool_indices_repeated,
+                            req_pool_indices_repeated[-1:].expand(pad_size),
+                        )
+                    )
         page_table_prep = None
         if (
             not is_ragged
@@ -2664,14 +2718,18 @@ class DeepseekV4AttnBackend(
             num_groups=bs,
             page_table_prep=page_table_prep,
         )
-        indexer_request_indices = req_pool_indices_repeated
-        if is_sail():
-            row_ids = torch.arange(
-                indexer_request_indices.numel(), device=indexer_request_indices.device
-            )
-            indexer_request_indices = torch.where(
-                row_ids < num_q_tokens, indexer_request_indices, -row_ids - 1
-            )
+        if fused_indexer_request_indices is not None:
+            indexer_request_indices = fused_indexer_request_indices
+        else:
+            indexer_request_indices = req_pool_indices_repeated
+            if is_sail():
+                row_ids = torch.arange(
+                    indexer_request_indices.numel(),
+                    device=indexer_request_indices.device,
+                )
+                indexer_request_indices = torch.where(
+                    row_ids < num_q_tokens, indexer_request_indices, -row_ids - 1
+                )
         indexer_metadata = (
             self.init_forward_metadata_indexer(
                 core_attn_metadata,
@@ -3512,6 +3570,10 @@ class DeepseekV4AttnBackend(
             query_pos = request_layout.pos.to(torch.int32)
         if query_pos.shape[0] < num_qo_tokens:
             query_pos = _pad_tensor_to_size(query_pos, num_qo_tokens, value=0)
+        # SAIL MegaAttention gets [window | top-k] column order for L2
+        # locality; other platforms keep the default [top-k | window] layout.
+        sail = get_platform().is_sail
+        swa_first = sail and self.mega_attn
         return SparsePrefillChunkCache.build(
             seq_lens=forward_batch.seq_lens.to(torch.int32),
             extend_seq_lens=extend_seq_lens.to(torch.int32),
@@ -3529,9 +3591,10 @@ class DeepseekV4AttnBackend(
             request_window_layout=request_layout,
             paged_swa=paged_swa,
             query_lens_cpu=query_lens_cpu,
+            swa_first=swa_first,
             compact_paged_swa=(
-                _is_sail
-                and tail is not None
+                sail
+                and paged_swa is not None
                 and tail.cp_metadata is None
                 and tail.scatter_indices is None
                 and num_queries == num_qo_tokens
@@ -4870,6 +4933,7 @@ class DeepseekV4AttnBackend(
         save_kv_cache: bool = True,
         attn_sink: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
+        mega_bf16_output: bool = False,
         mxfp4_output: bool = False,
         **_,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
@@ -5048,6 +5112,7 @@ class DeepseekV4AttnBackend(
                     if extra_indices is None
                     else extra_indices.squeeze(1),
                     extra_topk_lengths=extra_topk_lengths,
+                    bf16_output=mega_bf16_output,
                 )
 
             if (

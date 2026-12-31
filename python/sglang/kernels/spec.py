@@ -52,6 +52,7 @@ class KernelBackend(str, Enum):
     FLASHINFER = "flashinfer"
     FLASHMLA = "flashmla"
     DEEPGEMM = "deepgemm"
+    DEEPSELECT = "deepselect"
     AITER = "aiter"  # AMD aiter library (device=HIP)
     TORCH_NPU = "torch_npu"  # Ascend NPU vendor runtime (device=NPU)
     # TODO(RFC #29630): more provenance as needed (cpu-avx, sgl_kernel_npu, ...)

@@ -364,7 +364,8 @@ class DeepseekV2MLP(nn.Module):
         forward_batch=None,
         gemm_output_zero_allocator: BumpAllocator = None,
         gateup_pre_quant: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
-        gate_up_sms: Optional[int] = None,
+        gate_up_sms: int | None = None,
+        down_sms: Optional[int] = None,
     ):
         if self.is_replicated and x.shape[0] == 0:
             return x
@@ -444,11 +445,17 @@ class DeepseekV2MLP(nn.Module):
 
                 if project(down_input_fp8, down_input_scale, packed, down_output):
                     return down_output
-            deep_gemm_wrapper.gemm_nt_f8f8bf16(
-                (down_input_fp8, down_input_scale),
-                (self.down_proj.weight.t(), self.down_proj.weight_scale),
-                down_output,
+            budget = (
+                nullcontext()
+                if down_sms is None
+                else deep_gemm_wrapper.configure_deep_gemm_num_sms(down_sms)
             )
+            with budget:
+                deep_gemm_wrapper.gemm_nt_f8f8bf16(
+                    (down_input_fp8, down_input_scale),
+                    (self.down_proj.weight.t(), self.down_proj.weight_scale),
+                    down_output,
+                )
             return down_output
         # Fast path: fused silu+clamp+fp8_quant+deepgemm when conditions met.
         # Only valid when down_proj does NOT need an all-reduce and its weights
@@ -1138,7 +1145,6 @@ class DeepseekV2MoE(nn.Module):
         skip_shared_experts: bool = False,
         return_moe_output: bool = False,
         leave_output_sum: bool = False,
-        defer_mhc_add: bool = False,
     ) -> Union[torch.Tensor, MoEOutput]:
         """``return_moe_output`` asks for the pieces unmerged, as `MoEOutput`; only
         the TP paths honor it. Distinct from `get_forward().defer_moe_finalize`,
@@ -1174,7 +1180,7 @@ class DeepseekV2MoE(nn.Module):
                 hidden_states,
                 forward_batch,
                 input_ids_global=input_ids_global,
-                defer_mhc_add=defer_mhc_add,
+                leave_output_sum=leave_output_sum,
             )
         if self.draft_redundant_experts:
             raise RuntimeError(
@@ -1895,7 +1901,8 @@ class DeepseekV2MoE(nn.Module):
         hidden_states,
         gemm_output_zero_allocator: BumpAllocator = None,
         pre_quant_input: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
-        gate_up_sms: Optional[int] = None,
+        gate_up_sms: int | None = None,
+        down_sms: Optional[int] = None,
     ):
         if (hidden_states.shape[0] > 0) and (self.num_fused_shared_experts == 0):
             if pre_quant_input is None:
@@ -1925,11 +1932,13 @@ class DeepseekV2MoE(nn.Module):
                 # multiple of 4; the padded rows flow through the MLP (all ops
                 # are row-local) and are sliced off here.
                 out = self.shared_experts(
-                    hidden_states, gateup_pre_quant=pre_quant_input
+                    hidden_states, gateup_pre_quant=pre_quant_input, down_sms=down_sms
                 )
                 return out[: hidden_states.shape[0]]
             return self.shared_experts(
-                hidden_states, gemm_output_zero_allocator=gemm_output_zero_allocator
+                hidden_states,
+                gemm_output_zero_allocator=gemm_output_zero_allocator,
+                down_sms=down_sms,
             )
         else:
             return None

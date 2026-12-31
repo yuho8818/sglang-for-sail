@@ -1,9 +1,11 @@
-"""Static M890P FP8 projections for DSV4.1 verification.
+"""Static FP8 projections for DSV4.1 verification and DSpark draft.
 
 Keep ordinary NK weights for prefill, other graph sizes and fallback. Packed
 tensors belong to the layer so that overlapping streams share only read-only
 weights. Repacking after a checkpoint reload preserves graph addresses.
 """
+
+from typing import NamedTuple
 
 import torch
 
@@ -50,7 +52,12 @@ def _pack(pair):
     return dg.prepare_b64_projection_weights(w.detach(), s.detach())
 
 
-def _update(owner, pair):
+class _DraftShared(NamedTuple):
+    weight: torch.Tensor
+    scale: torch.Tensor
+
+
+def _update(owner, pair, *, draft=False):
     active = getattr(owner, "_ppu_b64", None)
     packed = _pack(pair)
     if packed is None:
@@ -58,7 +65,7 @@ def _update(owner, pair):
             raise RuntimeError("Packed projection no longer supported after reload")
         return
     if active is None:
-        owner._ppu_b64 = packed
+        owner._ppu_b64 = _DraftShared(*packed) if draft else packed
     else:
         for dst, src in zip(active, packed):
             if dst.device != src.device or dst.shape != src.shape:
@@ -66,13 +73,13 @@ def _update(owner, pair):
             dst.copy_(src)
 
 
-def prepare_shared(shared):
+def prepare_shared(shared, *, draft=False):
     if shared is not None:
         for layer, n, k in (
             (shared.gate_up_proj, 4608, 5120),
             (shared.down_proj, 5120, 2304),
         ):
-            _update(layer, _weight(layer, n, k))
+            _update(layer, _weight(layer, n, k), draft=draft)
 
 
 def prepare_output(attn):
@@ -108,12 +115,19 @@ def project(x, sx, packed, out):
     """Return False before writing anything when the ordinary path is required."""
     if packed is None or torch.compiler.is_compiling():
         return False
-    if x.ndim != 2 or x.shape[0] not in (32, 64, 96, 128, 192, 256, 512, 768, 1024):
+    if x.ndim != 2:
         return False
     m = x.shape[0]
     w, sw = packed
     # W13 stores [tiles, K/128, 128, 128]. W2 stores [K/128, N, 128].
     k = w.shape[-3] * 128
+    if isinstance(packed, _DraftShared):
+        # Three rows per request. Keep W2 on the general dispatcher at
+        # 48 and 192 rows; packing it lengthens the two-stream critical path.
+        if m not in ((24, 48, 96, 192) if k == 5120 else (24, 96, 768)):
+            return False
+    elif m not in (32, 64, 96, 128, 192, 256, 512, 768, 1024):
+        return False
     if (
         (m == 192 and k != 5120)
         or (m > 256 and k != 2304)

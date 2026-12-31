@@ -60,7 +60,7 @@ EPS = 1e-6
 # Measured single-call deviation from the FP32 ``hc_mix_stats`` reference
 # (Triton tf32x3 dot) at 256..16384 rows: <= 8e-5 relative Frobenius.
 SINGLE_CALL_FP32_TOL = 3e-4
-# TF32-weight discrimination, calibrated on M890 at 4096 rows: the
+# TF32-weight discrimination, calibrated on ZW-M890P sm8.9 at 4096 rows: the
 # single-call result stays within ~3.7e-6 relative Frobenius of the
 # TF32-rounded-weight reference, while the full-precision (fp32) weight
 # reference is >=3.3e-5 away. The bounds below therefore make the fp32-weight
@@ -143,18 +143,6 @@ class TestMhcPrenormPPU(CustomTestCase):
                     .item()
                 )
                 self.assertLess(diff, tol)
-
-    def _frob(self, got, want):
-        got, want = got.double(), want.double()
-        num = (got - want).square().sum()
-        den = (got.square() + want.square()).sum().clamp_min(1e-30)
-        return (num / den).sqrt().item()
-
-    def _triplet_frob(self, actual, expected):
-        return {
-            name: self._frob(got, want)
-            for name, got, want in zip(("pre", "post", "comb"), actual, expected)
-        }
 
     def test_draft_broadcast_replay(self):
         from sglang.kernels.ops.layernorm.mhc import (
@@ -273,6 +261,18 @@ class TestMhcPrenormPPU(CustomTestCase):
         main.wait_stream.assert_called_once_with(side)
         clear.assert_called_once_with(batch)
         self.assertFalse(hasattr(batch, "_ppu_dsv41_draft_initial_residual"))
+
+    def _frob(self, got, want):
+        got, want = got.double(), want.double()
+        num = (got - want).square().sum()
+        den = (got.square() + want.square()).sum().clamp_min(1e-30)
+        return (num / den).sqrt().item()
+
+    def _triplet_frob(self, actual, expected):
+        return {
+            name: self._frob(got, want)
+            for name, got, want in zip(("pre", "post", "comb"), actual, expected)
+        }
 
     def test_single_call_matches_triton_coefficients(self):
         from sglang.kernels.ops.layernorm.mhc import (
@@ -835,10 +835,17 @@ class TestMhcPrenormPPU(CustomTestCase):
                     x, fn, scale, base, ITERS, RMS_EPS, EPS, hc_mult=HC_BAD
                 )
         msg = str(ctx.exception)
-        # Survives `python -O`; both bounds keep the hi/lo fallback advice.
-        self.assertIn("hi/lo", msg)
         if self.sm89:
+            # Survives `python -O`; shape failures recommend the Triton path and
+            # do not suggest the hi/lo tuple (which hits the same shape check).
+            self.assertIn("Triton", msg)
+            self.assertNotIn("hi/lo", msg)
             self.assertIn("mix <= 32", msg)
+        else:
+            # ZW810E (SM80) is rejected by the architecture gate before the
+            # shape check and points callers at the hi/lo tuple instead.
+            self.assertIn("hi/lo", msg)
+            self.assertNotIn("Triton", msg)
 
     def test_build_tf32_parts_validates_attn_ffn_separately(self):
         from sglang.srt.hardware_backend.sail.attention import (
@@ -1125,11 +1132,12 @@ class TestMhcPrenormPPU(CustomTestCase):
             ppu_mhc_prenorm_hooks as hooks,
         )
 
-        # 89 and greater pass; 80 (ZW810E) and non-SAIL are rejected.
+        # Only architecture major 8 with SM >= 89 passes; 80 (ZW810E),
+        # SM90/SM100 and non-SAIL are rejected.
         self.assertTrue(self._gate(True, 89))
-        self.assertTrue(self._gate(True, 90))
-        self.assertTrue(self._gate(True, 100))
         self.assertFalse(self._gate(True, 80))
+        self.assertFalse(self._gate(True, 90))
+        self.assertFalse(self._gate(True, 100))
         self.assertFalse(self._gate(False, 89))
         # The runtime weight-cache gate must reuse the same predicate.
         from sglang.kernels.ops.layernorm import mhc as kernels
@@ -1137,6 +1145,7 @@ class TestMhcPrenormPPU(CustomTestCase):
         for is_sail, device_sm, want in (
             (True, 89, True),
             (True, 80, False),
+            (True, 90, False),
             (False, 89, False),
         ):
             platform = SimpleNamespace(is_sail=is_sail, device_sm=device_sm)
@@ -1153,7 +1162,7 @@ class TestMhcPrenormPPU(CustomTestCase):
         base = torch.zeros((MIX,), dtype=torch.float32)
         # A single FP32 weight on SM80 (or non-SAIL) must not silently enter the
         # torch.empty single-call branch; it has to be rejected up front.
-        for is_sail, device_sm in ((True, 80), (False, 89)):
+        for is_sail, device_sm in ((True, 80), (True, 90), (False, 89)):
             with self.subTest(is_sail=is_sail, device_sm=device_sm):
                 platform = SimpleNamespace(is_sail=is_sail, device_sm=device_sm)
                 with patch.object(kernels, "get_platform", return_value=platform):
@@ -1161,10 +1170,123 @@ class TestMhcPrenormPPU(CustomTestCase):
                         kernels.hc_mix_stats_sinkhorn_deepgemm(
                             x, fn, scale, base, ITERS, RMS_EPS, EPS
                         )
-                # Explicit platform error (survives `python -O`); mentions only
-                # the threshold and the hi/lo tuple fallback.
+                # Explicit platform error (survives `python -O`); mentions the
+                # major-8 bound, the SM threshold and the hi/lo tuple fallback.
+                self.assertIn("major 8", str(ctx.exception))
                 self.assertIn("device_sm >= 89", str(ctx.exception))
                 self.assertIn("hi/lo", str(ctx.exception))
+
+    def test_single_call_invalid_weight_raises(self):
+        import sglang.srt.layers.deep_gemm_wrapper.entrypoint as dg_entry
+        from sglang.kernels.ops.layernorm import mhc as kernels
+
+        torch = self.torch
+        # A small wheel-supported size (mix=8, k=128) passes the platform and
+        # size gates, so only the weight dtype/shape/contiguity check can
+        # reject; CPU tensors suffice because validation must fail before any
+        # kernel launch.
+        mix, k = MIX2, 128
+        x = torch.zeros((4, k), dtype=torch.bfloat16)
+        scale = torch.zeros((3,), dtype=torch.float32)
+        base = torch.zeros((mix,), dtype=torch.float32)
+        good = torch.zeros((mix, k), dtype=torch.float32)
+        bad_weights = {
+            "bf16_dtype": good.bfloat16(),
+            "wrong_n": torch.zeros((MIX, k), dtype=torch.float32),
+            "wrong_k": torch.zeros((mix, k // 2), dtype=torch.float32),
+            "non_contiguous": torch.zeros((mix, 2 * k), dtype=torch.float32)[:, :k],
+        }
+        platform = SimpleNamespace(is_sail=True, device_sm=89)
+        for name, fn in bad_weights.items():
+            with self.subTest(weight=name):
+                with (
+                    patch.object(kernels, "get_platform", return_value=platform),
+                    patch.object(dg_entry, "tf32_hc_prenorm_gemm") as op,
+                ):
+                    with self.assertRaises(ValueError) as ctx:
+                        kernels.hc_mix_stats_sinkhorn_deepgemm(
+                            x, fn, scale, base, ITERS, RMS_EPS, EPS, hc_mult=HC2
+                        )
+                op.assert_not_called()
+                # Explicit weight error (survives `python -O`); names the
+                # contract and the expected shape.
+                self.assertIn("contiguous FP32", str(ctx.exception))
+                self.assertIn(f"({mix}, {k})", str(ctx.exception))
+        # A valid weight passes the same check and reaches the single call.
+        with (
+            patch.object(kernels, "get_platform", return_value=platform),
+            patch.object(dg_entry, "tf32_hc_prenorm_gemm") as op,
+            patch.object(kernels, "_hc_mix_reduce_sinkhorn_kernel"),
+        ):
+            kernels.hc_mix_stats_sinkhorn_deepgemm(
+                x, good, scale, base, ITERS, RMS_EPS, EPS, hc_mult=HC2
+            )
+        self.assertEqual(op.call_count, 1)
+
+    def test_online_update_guard_exempts_parameter_alias(self):
+        from sglang.kernels.ops.layernorm.mhc import split_tf32_hc_weight
+        from sglang.srt.hardware_backend.sail.attention import (
+            ppu_mhc_prenorm_hooks as hooks,
+        )
+        from sglang.srt.model_executor.model_runner_components.weight_updater import (
+            _unsupported_derived_weight_cache_error,
+        )
+
+        torch = self.torch
+
+        class Layer(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.hc_mult = HC2
+                self.hidden_size = HIDDEN
+                self.hc_attn_fn = torch.nn.Parameter(torch.randn((MIX2, K2)))
+                self.hc_ffn_fn = torch.nn.Parameter(torch.randn((MIX2, K2)))
+
+        layer = Layer()
+        with patch.object(hooks, "_sail_single_call_supported", return_value=True):
+            hooks._build_tf32_parts(layer)
+        # The single-call cache is the parameter's own storage, not a copy.
+        self.assertEqual(
+            layer._hc_attn_tf32_parts.data_ptr(), layer.hc_attn_fn.data_ptr()
+        )
+        self.assertEqual(
+            layer._hc_ffn_tf32_parts.data_ptr(), layer.hc_ffn_fn.data_ptr()
+        )
+
+        def rejected():
+            error = _unsupported_derived_weight_cache_error(layer)
+            self.assertIsNotNone(error)
+            self.assertIn("compensated mHC", error)
+
+        with patch(
+            "sglang.kernels.ops.gemm.bf16_fp32.hpc_bf16xfp32_gemm_enabled",
+            return_value=False,
+        ):
+            # Verified parameter aliases keep online updates supported: an
+            # in-place loader write is visible through the cache.
+            self.assertIsNone(_unsupported_derived_weight_cache_error(layer))
+            attn_alias = layer._hc_attn_tf32_parts
+            with torch.no_grad():
+                layer.hc_attn_fn.add_(1.0)
+            self.assertTrue(torch.equal(attn_alias, layer.hc_attn_fn.data))
+
+            # A same-shape FP32 clone is a derived copy, not an alias.
+            layer._hc_attn_tf32_parts = attn_alias.clone()
+            rejected()
+
+            # A same-storage view with a different shape/stride is not a full
+            # alias either.
+            layer._hc_attn_tf32_parts = layer.hc_attn_fn.data[:, : K2 // 2]
+            rejected()
+
+            # hi/lo compensated tuples stay rejected.
+            layer._hc_attn_tf32_parts = split_tf32_hc_weight(layer.hc_attn_fn.data)
+            rejected()
+
+            # BF16 derived splits stay rejected even alongside valid aliases.
+            layer._hc_attn_tf32_parts = attn_alias
+            layer._hc_attn_bf16_parts = (torch.zeros((MIX2, K2)),)
+            rejected()
 
     def test_dispatch_uses_deepgemm_on_ppu(self):
         import sglang.srt.layers.deep_gemm_wrapper.entrypoint as dg_entry
@@ -1336,7 +1458,9 @@ class TestMhcPrenormPPU(CustomTestCase):
                             forward_mode=ForwardMode.EXTEND,
                         )
                 deepgemm.assert_not_called()
-                triton.assert_called_once()
+                self.assertEqual(
+                    triton.call_count, 1 if torch.version.cuda is not None else 0
+                )
                 self.assert_triplet_close(
                     actual, self.reference(x, fn, scale, base), 5e-5
                 )
@@ -1377,7 +1501,7 @@ class TestMhcPrenormPPU(CustomTestCase):
                 hc, x.view(4096, HC, HIDDEN), forward_mode=ForwardMode.EXTEND
             )
         deepgemm.assert_not_called()
-        triton.assert_called_once()
+        self.assertEqual(triton.call_count, 1 if torch.version.cuda is not None else 0)
         # The fallback must return correct coefficients, not just skip DeepGEMM.
         self.assert_triplet_close(actual, self.reference(x, fn, scale, base), 5e-5)
 

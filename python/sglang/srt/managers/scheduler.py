@@ -426,7 +426,6 @@ from sglang.srt.utils import (
     is_cuda,
     is_hip,
     is_mps,
-    is_sail,
     kill_itself_when_parent_died,
     rank_consensus_checker,
     set_gpu_proc_affinity,
@@ -1568,8 +1567,7 @@ class Scheduler(
         self.yoco_phase = None
         parallel = get_parallel()
         if (
-            is_sail()
-            and parallel.attn_dp_size == 8
+            parallel.attn_dp_size == 8
             and parallel.attn_tp_size == 1
             and parallel.attn_cp_size == 1
             and parallel.pp_size == 1

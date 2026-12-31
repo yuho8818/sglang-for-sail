@@ -1,5 +1,6 @@
 """CPU proof for the packed-byte NaN guard of uniform E4M3 raw gather."""
 
+import pytest
 import torch
 
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -30,3 +31,9 @@ def test_finite_fp8_round_trip_bytes():
     finite = (raw & 127) != 127
     restored = raw.view(torch.float8_e4m3fn).to(torch.bfloat16).to(torch.float8_e4m3fn)
     assert torch.equal(restored.view(torch.uint8)[finite], raw[finite])
+
+
+if __name__ == "__main__":
+    import sys
+
+    sys.exit(pytest.main([__file__, "-v"]))

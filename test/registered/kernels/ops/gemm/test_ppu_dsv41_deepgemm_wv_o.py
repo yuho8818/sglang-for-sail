@@ -1,5 +1,6 @@
-"""Check the opt-in Wv/O adapter on PPU."""
+"""Check the DSpark Draft DeepGEMM Wv/O adapter on PPU."""
 
+import sys
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -59,6 +60,8 @@ class TestDeepGemmWvO(CustomTestCase):
             attn_tp_size=1,
             wo_b=SimpleNamespace(weight=b.t(), weight_scale=sb, input_scale=None),
         )
+        with patch.dict(sys.modules, deep_gemm=None):
+            self.assertIsNone(fused.try_project(attn, x, sx, a, sa))
         with patch.object(deep_gemm, "experimental", None, create=True):
             self.assertIsNone(fused.try_project(attn, x, sx, a, sa))
         api = getattr(getattr(deep_gemm, "experimental", None), "v41f_wv_o_proj", None)
@@ -73,20 +76,18 @@ class TestDeepGemmWvO(CustomTestCase):
         stream.wait_stream(torch.cuda.current_stream())
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.stream(stream):
-            self.assertIsInstance(
-                fused.try_project(attn, x, sx, a, sa), fused.ProjectedOutput
-            )
+            self.assertIsInstance(fused.try_project(attn, x, sx, a, sa), torch.Tensor)
             with torch.cuda.graph(graph, stream=stream):
                 value = fused.try_project(attn, x, sx, a, sa)
         torch.cuda.current_stream().wait_stream(stream)
-        expected = torch.empty_like(value.tensor)
+        expected = torch.empty_like(value)
         mid = torch.empty((m, 8, 1024), device="cuda", dtype=torch.bfloat16)
         for factor in (1.0, 0.5, 4.0):
             sx.mul_(factor)
             graph.replay()
-            eager = fused.try_project(attn, x, sx, a, sa).tensor
+            eager = fused.try_project(attn, x, sx, a, sa)
             self.assertTrue(
-                torch.equal(value.tensor.view(torch.uint8), eager.view(torch.uint8))
+                torch.equal(value.view(torch.uint8), eager.view(torch.uint8))
             )
             deep_gemm.fp8_einsum(
                 "bhr,hdr->bhd", (x, sx.unsqueeze(-1)), (a, sa), mid, recipe=(1, 1, 4096)
@@ -98,7 +99,7 @@ class TestDeepGemmWvO(CustomTestCase):
             deep_gemm.fp8_gemm_nt(
                 (q, sf.to(q.device)), (b, sb), expected, recipe=(1, 1, 8192)
             )
-            rel_l2 = (value.tensor.float() - expected.float()).norm()
+            rel_l2 = (value.float() - expected.float()).norm()
             rel_l2 /= expected.float().norm().clamp_min(1e-12)
             self.assertLess(rel_l2.item(), 0.005)
 

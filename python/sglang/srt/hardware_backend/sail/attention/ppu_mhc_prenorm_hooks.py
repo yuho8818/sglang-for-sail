@@ -109,6 +109,8 @@ def _build_tf32_parts(layer) -> None:
         elif single_call:
             # The PPU kernel takes the FP32 weight and rounds it to TF32
             # in-kernel, so one call covers both the projection and square sums.
+            # Cache the parameter's own storage (not a copy): in-place weight
+            # updates refresh it, and the update guard exempts this alias.
             setattr(layer, attr, weight.data)
         elif sm80_baseline:
             setattr(layer, attr, split_tf32_hc_weight(weight.data))

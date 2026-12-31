@@ -42,7 +42,6 @@ class TestPpuMegaMhcCp(CustomTestCase):
             return Mock(side_effect=AssertionError(f"unexpected PPU BF16 path: {name}"))
 
         scope = {
-            "MhcExpertPair": type("MhcExpertPair", (), {}),
             "get_platform": lambda: platform,
             "get_forward": lambda: forward,
             "can_use_mega_mhc_prefill": lambda batch: batch.mode == "extend",

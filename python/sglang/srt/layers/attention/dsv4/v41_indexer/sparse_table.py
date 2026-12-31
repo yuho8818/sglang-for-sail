@@ -832,7 +832,11 @@ def select_prefill_rows(
             )
         else:
             select_prefill_block_ids(
-                logits, lens, nblocks[tile], out_blocks[tile], offsets=zero_offsets[tile]
+                logits,
+                lens,
+                nblocks[tile],
+                out_blocks[tile],
+                offsets=zero_offsets[tile],
             )
         if two_level and logits.dtype == torch.float32:
             topk_transform_candidates(

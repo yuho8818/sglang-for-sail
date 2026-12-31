@@ -214,8 +214,7 @@ def is_deep_select_supported() -> bool:
 def _wheel_available() -> bool:
     """Whether the precompiled PPU DeepSelect wheel exposes its top-k entry.
 
-    The JIT cannot build on PPU (its cluster probe requires sm90), so the wheel
-    is the DeepSelect backend there; every entry point below prefers it."""
+    The JIT cannot build on PPU (its cluster probe requires sm90)."""
     if not is_sail_runtime():
         return False
     try:
@@ -223,6 +222,15 @@ def _wheel_available() -> bool:
     except ImportError:
         return False
     return callable(topk) and callable(get_stride_requirement)
+
+
+def _use_wheel(topk: int) -> bool:
+    # The wheel's 2048 bucket uses ppu.cp.async.aiu.bulk.tensor, which
+    # asserts on 810E (ppu0010). Route both entry points to the existing
+    # exact fp32 kernels before launching anything on the device.
+    return _wheel_available() and not (
+        1024 < topk <= 2048 and current_arch().is_sm(8, 0)
+    )
 
 
 @functools.cache
@@ -287,7 +295,7 @@ def try_fused_ppu_page_transform(
     abort_when_nan_found: bool = False,
 ) -> Optional[torch.Tensor]:
     """Use the optional wheel API or let the caller retain its normal fallback."""
-    if not _wheel_available():
+    if not _use_wheel(topk):
         return None
     fused = _wheel_fused_page_transform()
     if fused is None or not _fused_page_layout_supported(
@@ -505,8 +513,8 @@ def _paged_fp32(
 def warn_no_backend() -> None:
     """One log per process: no DeepSelect backend here, so top-k runs on fp32."""
     logger.warning(
-        "DeepSelect has no backend on this device (no wheel and no supported "
-        "JIT arch); the top-k ranks exact fp32 values instead."
+        "DeepSelect has no backend for this device and top-k configuration. "
+        "Ranking exact fp32 values instead."
     )
 
 
@@ -642,7 +650,7 @@ def topk(
             )
         _jit_streaming_fp32_topk_module().topk(input, end, output_idx)
         return None, output_idx
-    if _wheel_available():
+    if _use_wheel(topk):
         if (
             begin is not None
             or indices_type != torch.int32
@@ -729,7 +737,7 @@ def topk_page_transform(
     value sort. Returns the int32 ``[rows, topk]`` indices.
     On PPU, use the wheel's fused paged API when it supports the layout.
     """
-    if _wheel_available():
+    if _use_wheel(topk):
         out = try_fused_ppu_page_transform(
             input,
             topk,

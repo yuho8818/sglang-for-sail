@@ -22,10 +22,11 @@ from typing import (
     Union,
 )
 
-import sglang.srt.models.deepseek_v2 as deepseek_v2
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+import sglang.srt.models.deepseek_v2 as deepseek_v2
 from sglang.kernels.ops.attention.dsv4 import (
     fused_norm_rope_inplace,
     fused_q_norm_rope,
@@ -38,6 +39,7 @@ from sglang.kernels.ops.attention.dsv4.wo_a import (
 )
 from sglang.kernels.ops.attention.flash_mla_sm120 import SM120_DECODE_MAX_TOKENS
 from sglang.kernels.ops.gemm.dsv4_wo_a import (
+    SAIL_WO_A_BMM_CONFIG,
     wo_a_bf16_gemv,
     wo_a_bf16_small_batch,
     wo_a_bf16_small_batch_mxfp8,
@@ -399,6 +401,7 @@ def _flashinfer_hc_pre(
     sinkhorn_iters: int,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     from flashinfer.mhc import mhc_pre_big_fuse
+
     from sglang.srt.layers.deep_gemm_wrapper.entrypoint import tf32_hc_prenorm_gemm
 
     num_tokens, hc_mult, hidden_size = x.shape
@@ -559,6 +562,53 @@ def _wo_a_bf16_bmm_token_major(o: torch.Tensor, wo_a: torch.Tensor) -> torch.Ten
     return result
 
 
+_wo_a_sail_bmm_disabled = False
+
+
+def _sail_wo_a_bf16_bmm(o: torch.Tensor, wo_a: torch.Tensor) -> Optional[torch.Tensor]:
+    global _wo_a_sail_bmm_disabled
+    if (
+        _wo_a_sail_bmm_disabled
+        or not get_platform().is_sail
+        or get_platform().device_sm < 89
+        or not envs.SGLANG_OPT_SAIL_DSPARK_WO_A_BMM.get()
+    ):
+        return None
+    if not (
+        o.ndim == 3
+        and wo_a.ndim == 3
+        and o.dtype == wo_a.dtype == torch.bfloat16
+        # Single M-tile gate (T <= BM): one M-tile streams the weight once; past
+        # BM a second M-tile re-reads the whole [G, R, D] weight and loses to the
+        # acBLAS einsum path. Small T below 48 is launch/weight-bound, and
+        # shapes with fewer output tiles than SMs underfill the device.
+        and 48 <= o.shape[0] <= SAIL_WO_A_BMM_CONFIG["BM"]
+        and o.shape[1] == wo_a.shape[0]
+        and o.shape[2] == wo_a.shape[2]
+        and o.is_cuda
+        and wo_a.is_cuda
+        and o.shape[2] % SAIL_WO_A_BMM_CONFIG["BK"] == 0
+        and wo_a.shape[1] % SAIL_WO_A_BMM_CONFIG["BN"] == 0
+        and wo_a.shape[0] * (wo_a.shape[1] // SAIL_WO_A_BMM_CONFIG["BN"])
+        >= _cuda_sm_count()
+        and o.stride(2) == 1
+        and wo_a.is_contiguous()
+    ):
+        return None
+    try:
+        from sglang.kernels.ops.gemm.dsv4_wo_a import wo_a_bf16_bmm_bf16_sail
+
+        return wo_a_bf16_bmm_bf16_sail(o, wo_a)
+    except Exception as err:
+        _wo_a_sail_bmm_disabled = True
+        logger.warning(
+            "SAIL wo_a batched BF16 GEMM failed; disabling it and falling back "
+            "to einsum for the rest of this process: %s",
+            err,
+        )
+        return None
+
+
 def _apply_wo_a_bf16_matmul(
     o: torch.Tensor,
     wo_a: torch.Tensor,
@@ -569,6 +619,7 @@ def _apply_wo_a_bf16_matmul(
     fast_path: bool = False,
     fp8_grid: bool = False,
     emit_fp8: bool = False,
+    sail_draft_bmm: bool = False,
 ) -> torch.Tensor | Mxfp8SwizzledInput | Fp8GridActivation | Mxfp8Activation:
     # o [T, G, D] @ wo_a [G, R, D] -> [T, G, R]; the fast paths below are gated
     # on the exact validated TP4 shapes and write token-major output directly.
@@ -637,6 +688,12 @@ def _apply_wo_a_bf16_matmul(
         and wo_a.is_contiguous()
     ):
         return _wo_a_bf16_bmm_token_major(o, wo_a)
+    # Dedicated DSpark-draft eligibility keeps this SAIL Triton path off
+    # target-model projections, whose numerics are validated on the other paths.
+    if fast_path and sail_draft_bmm and _is_cuda:
+        sail_out = _sail_wo_a_bf16_bmm(o, wo_a)
+        if sail_out is not None:
+            return sail_out
     # the 16-row decode kernels also serve V4.1's target-verify rows
     if (is_decode or is_target_verify) and hip_fast_path:
         y = _hip.wo_a_fp8_grid_matmul(o, wo_a, fp8_grid, emit_fp8=emit_fp8)
@@ -1816,12 +1873,25 @@ class MQALayer(MqaAttentionBase):
         if prepare_packet_q_b:
             self._prepare_native_q_projection()
             if (
-                envs.SGLANG_EXPERIMENT_PPU_DSV41_FUSED_QKV_Q8.get()
-                and envs.SGLANG_OPT_DSV41_MEGA_FP8.get()
+                envs.SGLANG_OPT_PPU_DSV41_DEEPGEMM_QKV.get()
+                and self.fuse_wqa_wkv
+                and self.n_local_heads == 64
+                and self.attn_tp_size == 1
+                and not self.q_head_norm
             ):
-                from sglang.srt.layers.ppu_dsv41_qkv import prepare_packet_qkv
+                from sglang.srt.layers.ppu_dsv41_qkv import (
+                    get_uniform_qkv,
+                    pack_indexer_q_b,
+                )
 
-                prepare_packet_qkv(self)
+                if (
+                    get_uniform_qkv(
+                        packet_weights=getattr(self.wq_b, "mega_q_b_project", None)
+                        is not None
+                    )
+                    is not None
+                ):
+                    pack_indexer_q_b(self)
 
     @staticmethod
     def _v41f_channel_weight(linear, rows, cols):
@@ -2110,20 +2180,18 @@ class MQALayer(MqaAttentionBase):
         )
 
     def _prepare_native_q_projection(self) -> None:
+        if not envs.SGLANG_OPT_DSV41_MEGA_FP8.get():
+            return
         from sglang.kernels.ops.attention import flash_mla_interface
 
-        decode = (
-            envs.SGLANG_OPT_DSV41_MEGA_FP8.get()
-            and flash_mla_interface.supports_native_fp8_rotated_query()
-        )
-        prefill = (
-            envs.SGLANG_OPT_DSV41_MEGA_FP8_PREFILL.get()
-            and flash_mla_interface.supports_native_fp8_rotated_prefill()
-        )
+        if not (
+            flash_mla_interface.supports_native_fp8_rotated_query()
+            or flash_mla_interface.supports_native_fp8_rotated_prefill()
+        ):
+            return
         layer = self.wq_b
         if (
-            not (decode or prefill)
-            or self.q_head_norm
+            self.q_head_norm
             or self.n_local_heads != 64
             or self.head_dim != 512
             or self.attn_tp_size != 1
@@ -2143,10 +2211,12 @@ class MQALayer(MqaAttentionBase):
         prepare = getattr(deep_gemm, "prepare_q_b_packet_weights", None)
         project = getattr(deep_gemm, "fp8_gemm_nt_q_b", None)
         if prepare is not None and project is not None:
-            # Both BF16 and rotated E4M3 projectors consume this one weight
-            # representation. Transposition during quant-method setup is a view.
             weight, scale = prepare(layer.weight.data, layer.weight_scale.data)
             self._preserve_v41f_q_b_weights()
+            if envs.SGLANG_OPT_PPU_DSV41_DEEPGEMM_QKV.get() and self.fuse_wqa_wkv:
+                from sglang.srt.layers.ppu_dsv41_qkv import preserve_projected_q_b
+
+                preserve_projected_q_b(self)
             layer.weight.data.copy_(weight)
             layer.weight_scale.data.copy_(scale)
             layer.mega_q_b_project = project
@@ -2213,7 +2283,10 @@ class MQALayer(MqaAttentionBase):
                     self, q, y, y_sf, attn_sink
                 )
                 return deepgemm_mxfp8_linear_input(y, y_sf)
-            o = q.new_empty((rows, self.n_local_groups, self.o_lora_rank))
+            if self._v41f_tail_output_enabled(rows):
+                o = q.new_empty((rows, 5120), dtype=torch.bfloat16)
+            else:
+                o = q.new_empty((rows, self.n_local_groups, self.o_lora_rank))
             bcg_deepseek_v4_mega_attention_with_output(self, q, o, attn_sink)
             return o
         return self._mega_core(
@@ -2225,6 +2298,20 @@ class MQALayer(MqaAttentionBase):
             not self.mega_mxfp4_wo_a
             and self.wo_b.deepgemm_mxfp8_input
             and mhc.fused_mxfp8_rows(rows)
+        )
+
+    def _v41f_tail_output_enabled(self, rows: int) -> bool:
+        # SM89-only by construction: _v41f_o_weight is prepared only on SM89
+        # because DeepGEMM's experimental.v41f_wv_o_proj kernel currently
+        # targets AC_PPU0015 (SM89) only; SM90 (ZW-V900) support is out of
+        # scope here. The separate swa_first index layout is enabled on all
+        # SAIL architectures and has not been individually measured on SM90.
+        return (
+            get_platform().is_sail
+            and self._v41f_o_weight is not None
+            and self.attn_tp_size == 1
+            and in_replay_tail_graph()
+            and 0 < rows <= 262143
         )
 
     def _mega_core(
@@ -2345,11 +2432,17 @@ class MQALayer(MqaAttentionBase):
                 flashinfer=deepgemm_pair_takes_flashinfer(),
             )
         # The attention kernel returns inverse-rotated, quantized context.
+        v41f_direct_out = (
+            isinstance(out, torch.Tensor)
+            and out.ndim == 2
+            and out.shape == (rows, 5120)
+            and out.dtype == torch.bfloat16
+            and out.is_contiguous()
+        )
         if (
             self._v41f_o_weight is not None
             and self.attn_tp_size == 1
-            and out is None
-            and allow_mxfp8_output
+            and ((out is None and allow_mxfp8_output) or v41f_direct_out)
             and rows > 0
             and o_fp8.shape == (rows, 8, 4096)
             and o_fp8.dtype == torch.float8_e4m3fn
@@ -2360,7 +2453,7 @@ class MQALayer(MqaAttentionBase):
         ):
             import deep_gemm
 
-            if envs.SGLANG_OPT_PPU_DSV41_PACKED_WO.get():
+            if not v41f_direct_out and envs.SGLANG_OPT_PPU_DSV41_PACKED_WO.get():
                 from sglang.srt.layers.ppu_dsv41_packed import output_projection
 
                 packed = output_projection(self, o_fp8, o_s.view(rows, 8, 1))
@@ -2368,10 +2461,14 @@ class MQALayer(MqaAttentionBase):
                     self._log_v41f_projection("packed_wv_o_proj", forward_batch)
                     return packed
 
+            # The projection always returns BF16, including when Q is FP8.
+            y = (
+                out
+                if v41f_direct_out
+                else q.new_empty((rows, 5120), dtype=torch.bfloat16)
+            )
             from sglang.srt.layers.ppu_dsv41_deepgemm_wv_o import run_wv_o
 
-            # The fused projection returns BF16 hidden states even with FP8 Q.
-            y = q.new_empty((rows, 5120), dtype=torch.bfloat16)
             run_wv_o(
                 deep_gemm.experimental.v41f_wv_o_proj,
                 (o_fp8, o_s.view(rows, 8, 1)),
@@ -2381,6 +2478,31 @@ class MQALayer(MqaAttentionBase):
             )
             self._log_v41f_projection("v41f_wv_o_proj", forward_batch)
             return y
+        if v41f_direct_out:
+            wo_a = _fp8_wo_a_einsum(
+                o_fp8, o_s, *self.mega_wo_a, recipe=self.mega_wo_a_recipe
+            )
+            out.copy_(self._project_wo_b(wo_a, False))
+            self._log_v41f_projection(
+                "v41f_wv_o_proj", forward_batch, fallback="tail output contract"
+            )
+            return out
+        if (
+            _is_sail
+            and out is None
+            and allow_mxfp8_output
+            and self.mega_wo_a is not None
+            and envs.SGLANG_OPT_PPU_DSV41_FUSED_OUTPUT_PROJECTION.get()
+            and (
+                forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_target_verify()
+            )
+        ):
+            from sglang.srt.layers.ppu_dsv41_output_projection import try_project
+
+            fused = try_project(self, o_fp8, o_s, *self.mega_wo_a)
+            if fused is not None:
+                return fused
         if isinstance(out, tuple):
             y, y_sf = out
             _fp8_wo_a_einsum(
@@ -3721,48 +3843,59 @@ class MQALayer(MqaAttentionBase):
                     projected_index_q=index_q,
                 )
 
+        qkv = None
         if (
             q is None
             and _is_sail
-            and self.is_dsv41
             and self.use_mega_attention
-            and envs.SGLANG_EXPERIMENT_PPU_DSV41_FUSED_QKV_Q8.get()
-            and forward_batch.forward_mode.is_extend()
-            and not forward_batch.encoder_swa_replay
+            and envs.SGLANG_OPT_PPU_DSV41_DEEPGEMM_QKV.get()
             and not envs.SGLANG_DSV4_USE_BF16_KV_QUANT_SOURCE.get()
             and not unified
             and not is_cp_active(forward_batch)
             and not is_in_breakable_cuda_graph()
             and not in_replay_tail_graph()
+            and (
+                forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_target_verify()
+                or (
+                    forward_batch.forward_mode.is_extend_without_speculative()
+                    and not forward_batch.encoder_swa_replay
+                    and x.shape[0] >= 4096
+                    and self.indexer is not None
+                    and envs.SGLANG_EXPERIMENT_PPU_DSV41_FUSED_QKV_Q8.get()
+                )
+            )
         ):
             from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
-            from sglang.srt.layers.ppu_dsv41_qkv import try_project_packet_qkv
+            from sglang.srt.layers.ppu_dsv41_qkv import try_project
 
             if not (
                 is_batch_invariant_mode_enabled()
                 or get_exec().deterministic.enable_deterministic_inference
                 or get_lora().enable_lora
             ):
-                fused = try_project_packet_qkv(
+                qkv = try_project(
                     self,
                     x,
                     x_quant,
+                    positions,
                     forward_batch,
                     attn_backend,
                     get_token_to_kv_pool(),
                 )
-                if fused is not None:
-                    q, index_q = fused
-                    if self.compressor is not None or index_q is not None:
-                        attn_backend.forward_low_ratio_sources(
-                            layer=self,
-                            x=x,
-                            q_lora=None,
-                            positions=positions,
-                            forward_batch=forward_batch,
-                            run_indexer=index_q is not None,
-                            projected_index_q=index_q,
-                        )
+
+        if qkv is not None:
+            q, projected_index_q = qkv
+            if self.compressor is not None or projected_index_q is not None:
+                attn_backend.forward_low_ratio_sources(
+                    layer=self,
+                    x=x,
+                    q_lora=None,
+                    positions=positions,
+                    forward_batch=forward_batch,
+                    run_indexer=projected_index_q is not None,
+                    projected_index_q=projected_index_q,
+                )
 
         if q is None and has_mhc_token_fp8:
             accepts = getattr(self, "accepts_ppu_mhc_token_fp8_input", None)
@@ -4069,6 +4202,23 @@ class MQALayer(MqaAttentionBase):
                     o_fp8, o_s = sglang_per_token_quant_fp8(
                         o.reshape(T * G, D).contiguous()
                     )
+                    if envs.SGLANG_OPT_PPU_DSV41_FUSED_OUTPUT_PROJECTION.get() and (
+                        forward_batch.forward_mode.is_decode()
+                        or forward_batch.forward_mode.is_target_verify()
+                    ):
+                        from sglang.srt.layers.ppu_dsv41_output_projection import (
+                            try_project,
+                        )
+
+                        fused = try_project(
+                            self,
+                            o_fp8.view(T, G, D),
+                            o_s.view(T, G),
+                            wo_a_weight_3d,
+                            wo_a_scale,
+                        )
+                        if fused is not None:
+                            return fused
                     output = torch.empty(T, G, R, device=o.device, dtype=torch.bfloat16)
                     deep_gemm.fp8_einsum(
                         "bhr,hdr->bhd",
@@ -4197,6 +4347,12 @@ class MQALayer(MqaAttentionBase):
     def _project_wo_b(self, o, defer_all_reduce: bool = False):
         from sglang.srt.layers.moe.utils import should_skip_mlp_all_reduce
 
+        if _is_sail and envs.SGLANG_OPT_PPU_DSV41_FUSED_OUTPUT_PROJECTION.get():
+            from sglang.srt.layers.ppu_dsv41_output_projection import ProjectedOutput
+
+            if isinstance(o, ProjectedOutput):
+                assert self.attn_tp_size == 1
+                return o.tensor
         defer_all_reduce = defer_all_reduce and (
             self.attn_tp_size > 1
             and (
@@ -4827,7 +4983,6 @@ class DeepseekV4CudaDecoderLayer(DeepseekV4DecoderLayerBase):
                 skip_shared_experts=transport.do_shared_local,
                 return_moe_output=transport.return_moe_output,
                 leave_output_sum=True,
-                defer_mhc_add=transport.defer_mhc_add,
             )
             return output.finish(hidden_states)
 
@@ -5041,7 +5196,7 @@ class DeepseekV4Model(nn.Module):
             device_module.Stream()
             if _is_sail
             and self.engram_layout is not None
-            and envs.SGLANG_OPT_PPU_ENGRAM_WKV_BF16.get()
+            and envs.SGLANG_SAIL_OPT_DSV41_ENGRAM_BF16_DEEPGEMM.get()
             and envs.SGLANG_EXPERIMENT_PPU_DSV41_ENGRAM_WKV_LOOKAHEAD.get()
             else None
         )
@@ -5301,7 +5456,9 @@ class DeepseekV4Model(nn.Module):
             if any(layer is not None for layer in engrams):
                 from sglang.srt.layers.engram import prefetch_engram_peer_rows
 
-                prefetch_engram_peer_rows(engrams, hash_ids)
+                prefetch_engram_peer_rows(
+                    engrams, hash_ids, forward_batch, hidden_states
+                )
         tail = None
         if (
             self.late_layer_start is not None
@@ -5352,17 +5509,6 @@ class DeepseekV4Model(nn.Module):
         eng_prefetch_stream = self.engram_wkv_stream
         eng_first = eng_later = None
         eng_later_kv = None
-        fuse_second_engram_post = (
-            _is_sail
-            and envs.SGLANG_OPT_PPU_DSV41_SECOND_ENGRAM_POST_GATE.get()
-            and forward_batch.batch_size == 64
-            and tail is None
-            and not use_tail_graph
-        )
-        if fuse_second_engram_post:
-            from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
-
-            fuse_second_engram_post = not is_batch_invariant_mode_enabled()
         if (
             eng_prefetch_stream is not None
             and not cp_extend
@@ -5378,21 +5524,33 @@ class DeepseekV4Model(nn.Module):
                 if later.supports_wkv_lookahead():
                     eng_first, eng_later = layer_ids
         for i in range(self.start_layer, self.end_layer):
+            prepared_kv = None
+            if i == eng_later and eng_later_kv is not None:
+                consumer = torch.cuda.current_stream()
+                consumer.wait_stream(eng_prefetch_stream)
+                eng_later_kv.record_stream(consumer)
+                prepared_kv = eng_later_kv
             engram_fused = False
             if _is_cuda:
                 layer = self.layers[i]
-                if (
-                    fuse_second_engram_post
-                    and i == eng_later
-                    and eng_later_kv is not None
-                ):
-                    fused_state = hc_boundary.materialize_second_engram(
+                # The sole caller gates on hc_pre_from_prev_sublayer already.
+                if layer.engram is not None:
+                    fused_state = hc_boundary.materialize_engram(
                         hidden_states,
                         forward_batch,
-                        layer.engram,
-                        eng_later_kv,
-                        eng_prefetch_stream,
-                        local_input_ids,
+                        engram=layer.engram,
+                        hash_ids=hash_ids[:, layer.engram.layer_hash_index],
+                        input_ids=local_input_ids,
+                        cp_all_tokens=cp_extend,
+                        prepared_kv=prepared_kv,
+                        allow_shared_post=(
+                            prepared_kv is not None
+                            and _is_sail
+                            and envs.SGLANG_OPT_PPU_DSV41_SECOND_ENGRAM_POST_GATE.get()
+                            and forward_batch.batch_size == 64
+                            and tail is None
+                            and not use_tail_graph
+                        ),
                     )
                     if fused_state is not None:
                         hidden_states = state = fused_state
@@ -5534,12 +5692,6 @@ class DeepseekV4Model(nn.Module):
             if engram is not None and not engram_fused:
                 # No local name holds the pre-Engram residual: it would stay alive
                 # until the next Engram layer.
-                prepared_kv = None
-                if i == eng_later and eng_later_kv is not None:
-                    consumer = torch.cuda.current_stream()
-                    consumer.wait_stream(eng_prefetch_stream)
-                    eng_later_kv.record_stream(consumer)
-                    prepared_kv = eng_later_kv
                 hidden_states = engram(
                     state.residual,
                     hash_ids[:, engram.layer_hash_index],
@@ -5548,19 +5700,22 @@ class DeepseekV4Model(nn.Module):
                     cp_all_tokens=cp_extend,
                     prepared_kv=prepared_kv,
                 )
-                if i == eng_first:
-                    later = self.layers[eng_later].engram
-                    eng_prefetch_stream.wait_stream(torch.cuda.current_stream())
-                    # Hash IDs and the table are ready before the next residual.
-                    with torch.cuda.stream(eng_prefetch_stream):
-                        later_ids = hash_ids[:, later.layer_hash_index]
-                        eng_later_kv = later.peer_fp8_wkv(later_ids, forward_batch)
-                        if eng_later_kv is None:
-                            rows = later.embed_rows(later_ids, forward_batch, cp_all_tokens=False)
-                            eng_later_kv = later.project_lookahead_wkv(rows.flatten(-2))
                 state = state.with_residual(hidden_states)
                 if _is_cuda:
                     hidden_states = residual_batch.set_written(state, forward_batch)
+            elif engram_fused:
+                hidden_states = residual_batch.set_written(state, forward_batch)
+            if i == eng_first:
+                later = self.layers[eng_later].engram
+                eng_prefetch_stream.wait_stream(torch.cuda.current_stream())
+                # Hash IDs and the table are ready before the next residual.
+                with torch.cuda.stream(eng_prefetch_stream):
+                    rows = later.embed_rows(
+                        hash_ids[:, later.layer_hash_index],
+                        forward_batch,
+                        cp_all_tokens=False,
+                    )
+                    eng_later_kv = later.project_lookahead_wkv(rows.flatten(-2))
             if capture_dspark and i in self.dspark_layers_to_capture:
                 from sglang.kernels.ops.layernorm.mhc import mhc_stream_mean
 
@@ -5774,8 +5929,22 @@ class DeepseekV4Model(nn.Module):
             )
         from sglang.srt.layers.moe.mega_gate import mega_gate_forward_scope
 
+        qkv_positions_scope = nullcontext()
+        if (
+            _is_sail
+            and forward_batch.forward_mode.is_target_verify()
+            and envs.SGLANG_EXPERIMENT_PPU_DSV41_VERIFY_POSITIONS_REUSE.get()
+            and envs.SGLANG_OPT_PPU_DSV41_DEEPGEMM_QKV.get()
+            and getattr(get_attn_backend(), "native_fp8", False)
+            and not is_in_breakable_cuda_graph()
+            and not in_replay_tail_graph()
+        ):
+            from sglang.srt.layers.ppu_dsv41_qkv import verify_qkv_positions_scope
+
+            qkv_positions_scope = verify_qkv_positions_scope(forward_batch, positions)
+
         try:
-            with mega_gate_forward_scope(forward_batch):
+            with mega_gate_forward_scope(forward_batch), qkv_positions_scope:
                 return self._forward_impl(
                     input_ids, positions, forward_batch, input_embeds, pp_proxy_tensors
                 )

@@ -8,7 +8,6 @@ import torch
 import triton
 import triton.language as tl
 
-
 ROWS, WIDTH, INNER = 256, 25600, 6144
 CAPACITY, WAYS, COMPACT = 512, 4, 32
 P = ct.c_void_p

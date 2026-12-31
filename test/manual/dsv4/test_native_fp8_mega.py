@@ -2,6 +2,7 @@
 
 import math
 import unittest
+from types import SimpleNamespace
 
 import torch
 
@@ -54,6 +55,7 @@ class TestNativeMegaIntegration(CustomTestCase):
             [torch.ones(8, 32, device="cuda"), torch.zeros(8, 32, device="cuda")], -1
         )
         backend = object.__new__(DeepseekV4MegaAttnBackend)
+        backend.token_to_kv_pool = SimpleNamespace(uniform_fp8=True)
         backend.softmax_scale = 512**-0.5
         backend._swa_interleaved = False
         args = dict(

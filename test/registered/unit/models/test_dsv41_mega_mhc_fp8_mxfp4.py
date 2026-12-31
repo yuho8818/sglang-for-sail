@@ -124,6 +124,7 @@ class TestMegaGatePrefillPredicate(CustomTestCase):
             "envs": ENV_NS["envs"],
             "_is_sail": True,
             "_FALLBACK_MSG": "",
+            "_use_benchmark_random_routing": lambda moe, batch: False,
             "print_info_once": lambda *args: None,
             "get_forward": lambda: SimpleNamespace(sp_active=False),
         }
@@ -226,6 +227,8 @@ def mega_moe_namespace():
         "envs": ENV_NS["envs"],
         "_is_sail": True,
         "_device_sm": 89,
+        "TirxRoutedWorkspace": type("TirxRoutedWorkspace", (), {}),
+        "get_is_capture_mode": lambda: False,
         "SM80_INT8_MMA_TYPE": "int8",
         "logger": SimpleNamespace(warning=lambda *args: None),
         "should_use_mega_gate": lambda *args: True,
@@ -247,12 +250,13 @@ def mega_moe_namespace():
             "MegaMoeFp4Input",
             "_mega_moe_input_in_buffer",
             "mega_moe_input_target",
+            "_fp4_verify_batch_size",
             "_run_mega_routed",
             "run_mega_routed_experts",
         ],
         ns,
     )
-    ns["_mega_moe_buffer"] = lambda moe: moe.buf
+    ns["_mega_moe_buffer"] = lambda moe, *, use_ultra_ep=False: moe.buf
     return ns
 
 

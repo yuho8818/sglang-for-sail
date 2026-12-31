@@ -68,6 +68,64 @@ def build_compressed_token_ids(
     return out
 
 
+@triton.jit(do_not_specialize=["N_REQ"])
+def _compact_paged_swa_kernel(
+    starts_ptr,
+    N_REQ,
+    BLOCK_REQ: tl.constexpr,
+    slots_ptr,
+    lens_ptr,
+    compact_ptr,
+    out_idx_ptr,
+    slots_stride,
+    W: tl.constexpr,
+    BLOCK_W: tl.constexpr,
+):
+    r = tl.program_id(0)
+    c = tl.arange(0, BLOCK_W)
+    in_w = c < W
+    slot = tl.load(slots_ptr + r * slots_stride + c, mask=in_w, other=-1)
+    swalen = tl.load(lens_ptr + r)
+    valid = in_w & (slot >= 0) & (c < swalen)
+    # Consecutive queries of a request share physical slots. Leave space for
+    # W-1 history rows per non-empty request, independent of the slot values.
+    if BLOCK_REQ == 1:
+        inv = (W - 1 + r) - c
+    else:
+        req = tl.arange(0, BLOCK_REQ)
+        start = tl.load(starts_ptr + req, mask=req < N_REQ, other=0)
+        end = tl.load(starts_ptr + req + 1, mask=req < N_REQ, other=0)
+        rank = tl.sum(((start <= r) & (end > start)).to(tl.int32), axis=0)
+        inv = r + rank * (W - 1) - c
+    tl.store(out_idx_ptr + r * W + c, tl.where(valid, inv, -1), mask=in_w)
+    tl.atomic_max(compact_ptr + inv, slot, mask=valid)
+
+
+def compact_paged_swa_indices(
+    starts: torch.Tensor,
+    slots: torch.Tensor,
+    lengths: torch.Tensor,
+    compact: torch.Tensor,
+    indices: torch.Tensor,
+) -> None:
+    """Fill the zeroed compact slot table and the newest-first index map."""
+    rows, window = slots.shape
+    num_reqs = starts.numel() - 1
+    _compact_paged_swa_kernel[(rows,)](
+        starts,
+        num_reqs,
+        triton.next_power_of_2(num_reqs),
+        slots,
+        lengths,
+        compact,
+        indices,
+        slots.stride(0),
+        W=window,
+        BLOCK_W=triton.next_power_of_2(window),
+        num_warps=4,
+    )
+
+
 @triton.jit
 def _build_swa_token_ids_kernel(
     out_ptr,
@@ -117,6 +175,7 @@ def _combine_topk_swa_indices_kernel(
     num_reqs,
     top_k,
     EXPLICIT_SWA: tl.constexpr,
+    SWA_FIRST: tl.constexpr,
     COMPRESS_RATIO: tl.constexpr,
     WINDOW_SIZE: tl.constexpr,
     WIDTH: tl.constexpr,
@@ -165,34 +224,71 @@ def _combine_topk_swa_indices_kernel(
     combined_row = token.to(tl.int64)[:, None] * combined_indices_stride
     topk_row = token.to(tl.int64)[:, None] * topk_indices_stride
 
-    # Whole rows, -1 padded, so the output needs no fill pass:
-    # [top-k (-1 holes kept) | window | -1 up to WIDTH].
+    # Whole rows, -1 padded, so the output needs no fill pass. Default order is
+    # [top-k (-1 holes kept) | window | -1 up to WIDTH]; SWA_FIRST emits
+    # [window | top-k (-1 holes kept) | -1 up to WIDTH] with the same scanned
+    # prefix length.
     offset = tl.arange(0, PADDED_WIDTH)[None, :]
-    in_topk = offset < topk_len[:, None]
-    topk_vals = tl.load(
-        topk_indices_ptr + topk_row + offset, mask=valid[:, None] & in_topk, other=-1
-    )
-    # Workspace SWA index: swa_base[r] + (gather_offset_in_buffer).
-    # For positions [pos - swa_len + 1, pos], the buffer offsets are
-    # [pos - swa_len + 1 - gather_start, pos - gather_start].
-    in_swa = offset < (topk_len + swa_len)[:, None]
-    if EXPLICIT_SWA:
-        swa_vals = tl.load(
-            swa_indices_ptr
-            + token.to(tl.int64)[:, None] * swa_indices_stride
-            + (offset - topk_len[:, None]),
-            mask=owned[:, None] & ~in_topk & in_swa,
+    if SWA_FIRST:
+        in_swa = offset < swa_len[:, None]
+        in_topk = offset < (swa_len + topk_len)[:, None]
+        topk_vals = tl.load(
+            topk_indices_ptr + topk_row + (offset - swa_len[:, None]),
+            mask=valid[:, None] & in_topk & ~in_swa,
             other=-1,
         )
-        swa_vals = tl.where(swa_vals >= 0, swa_base[:, None] + swa_vals, -1)
+        # Workspace SWA index: swa_base[r] + (gather_offset_in_buffer).
+        # For positions [pos - swa_len + 1, pos], the buffer offsets are
+        # [pos - swa_len + 1 - gather_start, pos - gather_start].
+        if EXPLICIT_SWA:
+            swa_vals = tl.load(
+                swa_indices_ptr
+                + token.to(tl.int64)[:, None] * swa_indices_stride
+                + offset,
+                mask=owned[:, None] & in_swa,
+                other=-1,
+            )
+            swa_vals = tl.where(swa_vals >= 0, swa_base[:, None] + swa_vals, -1)
+        else:
+            swa_start = swa_base + pos - swa_len + 1 - gather_start
+            swa_vals = swa_start[:, None] + offset
+        vals = tl.where(
+            in_swa,
+            swa_vals,
+            tl.where(
+                in_topk,
+                tl.where(topk_vals >= 0, topk_vals + compressed_base[:, None], -1),
+                -1,
+            ),
+        )
     else:
-        swa_start = swa_base + pos - swa_len + 1 - gather_start
-        swa_vals = swa_start[:, None] + (offset - topk_len[:, None])
-    vals = tl.where(
-        in_topk,
-        tl.where(topk_vals >= 0, topk_vals + compressed_base[:, None], -1),
-        tl.where(in_swa, swa_vals, -1),
-    )
+        in_topk = offset < topk_len[:, None]
+        topk_vals = tl.load(
+            topk_indices_ptr + topk_row + offset,
+            mask=valid[:, None] & in_topk,
+            other=-1,
+        )
+        # Workspace SWA index: swa_base[r] + (gather_offset_in_buffer).
+        # For positions [pos - swa_len + 1, pos], the buffer offsets are
+        # [pos - swa_len + 1 - gather_start, pos - gather_start].
+        in_swa = offset < (topk_len + swa_len)[:, None]
+        if EXPLICIT_SWA:
+            swa_vals = tl.load(
+                swa_indices_ptr
+                + token.to(tl.int64)[:, None] * swa_indices_stride
+                + (offset - topk_len[:, None]),
+                mask=owned[:, None] & ~in_topk & in_swa,
+                other=-1,
+            )
+            swa_vals = tl.where(swa_vals >= 0, swa_base[:, None] + swa_vals, -1)
+        else:
+            swa_start = swa_base + pos - swa_len + 1 - gather_start
+            swa_vals = swa_start[:, None] + (offset - topk_len[:, None])
+        vals = tl.where(
+            in_topk,
+            tl.where(topk_vals >= 0, topk_vals + compressed_base[:, None], -1),
+            tl.where(in_swa, swa_vals, -1),
+        )
     tl.store(
         combined_indices_ptr + combined_row + offset,
         vals,
@@ -223,6 +319,7 @@ def combine_topk_swa_indices(
     out_lens: Optional[torch.Tensor] = None,
     swa_indices: Optional[torch.Tensor] = None,
     swa_lengths: Optional[torch.Tensor] = None,
+    swa_first: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Combine top-k and SWA indices for flash_mla_sparse_fwd.
 
@@ -232,6 +329,8 @@ def combine_topk_swa_indices(
     compressed_base and swa_base address the flat workspace. SWA-only layers use
     topk == 0, but compress_ratio must still be positive.
     Optional SWA indices are relative to swa_base and preserve replay floors.
+    ``swa_first`` writes ``[window | top-k | -1]`` instead of
+    ``[top-k | window | -1]`` while keeping the same scanned prefix length.
 
     Returns int32 indices [num_tokens, padded_topk_swa] and per-token scanned-prefix
     lengths, including -1 entries skipped by attention. Width is padded to 128.
@@ -299,6 +398,7 @@ def combine_topk_swa_indices(
         num_reqs,
         top_k=topk,
         EXPLICIT_SWA=swa_indices is not None,
+        SWA_FIRST=swa_first,
         COMPRESS_RATIO=compress_ratio,
         WINDOW_SIZE=window_size,
         WIDTH=combined_topk,

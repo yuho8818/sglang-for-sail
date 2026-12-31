@@ -82,7 +82,7 @@ class TestPackedProjection(unittest.TestCase):
                 y = torch.empty(256, n, device="cuda", dtype=torch.bfloat16)
                 ref = torch.empty_like(y)
                 multi = hasattr(self.dg, "fp8_decode_projection")
-                for m in (17, 32, 64, 96, 128, 192, 224, 384, 512, 768, 1024):
+                for m in (17, 24, 32, 48, 64, 96, 128, 192, 224, 384, 512, 768, 1024):
                     with self.subTest(layer=name, m=m):
                         inputs = pair(m, k)
                         dst = y.new_full((m, n), 7)
@@ -114,7 +114,54 @@ class TestPackedProjection(unittest.TestCase):
                     self.dg.fp8_gemm_nt(
                         (x, sx), (layer.weight.t(), layer.weight_scale), ref
                     )
-                    self.assertTrue(torch.equal(y.view(torch.uint8), ref.view(torch.uint8)))
+                    self.assertTrue(
+                        torch.equal(y.view(torch.uint8), ref.view(torch.uint8))
+                    )
+
+    @torch.inference_mode()
+    def test_draft_shared(self):
+        with torch.cuda.stream(torch.cuda.Stream()):
+            mlp = SimpleNamespace()
+            layouts = (("gate_up_proj", 4608, 5120), ("down_proj", 5120, 2304))
+            for name, n, k in layouts:
+                w, sw = pair(n, k)
+                setattr(mlp, name, SimpleNamespace(weight=w.t(), weight_scale=sw))
+            self.ops.prepare_shared(mlp, draft=True)
+            for name, n, k in layouts:
+                layer = getattr(mlp, name)
+                for m in (23, 24, 25, 32, 47, 48, 49, 96, 192, 384, 768):
+                    with self.subTest(layer=name, m=m):
+                        x, sx = pair(m, k)
+                        # Guard the rows after the logical output, including the
+                        # unused half of the last MMA tile for 24-row inputs.
+                        storage = torch.full(
+                            (m + 8, n), 7, device="cuda", dtype=torch.bfloat16
+                        )
+                        dst = storage[:m]
+                        hit = self.ops.project(x, sx, layer._ppu_b64, dst)
+                        expected = m in (24, 96) or (
+                            m in (48, 192) if k == 5120 else m == 768
+                        )
+                        self.assertEqual(hit, expected)
+                        if not hit:
+                            self.assertTrue((storage == 7).all().item())
+                            continue
+                        ref = torch.empty_like(dst)
+                        graph = torch.cuda.CUDAGraph()
+                        with torch.cuda.graph(graph):
+                            self.ops.project(x, sx, layer._ppu_b64, dst)
+                        for reload in (False, True):
+                            if reload:
+                                sx[::3].zero_()
+                                layer.weight_scale.mul_(0.875)
+                                self.ops.prepare_shared(mlp, draft=True)
+                            dst.fill_(float("nan"))
+                            graph.replay()
+                            self.dg.fp8_gemm_nt(
+                                (x, sx), (layer.weight.t(), layer.weight_scale), ref
+                            )
+                            self.assertTrue(torch.equal(dst, ref))
+                            self.assertTrue((storage[m:] == 7).all().item())
 
 
 if __name__ == "__main__":

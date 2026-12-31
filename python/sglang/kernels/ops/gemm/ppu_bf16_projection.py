@@ -2,15 +2,14 @@
 
 import torch
 
-from sglang.srt.utils.device import is_sail
-
-_IS_SAIL = is_sail()
-
 
 def _run_bf16_projection(x, weight, dtype, out):
     shape = (x.shape[0], weight.shape[0])
     if out is not None and (
-        out.shape != shape or out.dtype != dtype or out.device != x.device or not out.is_contiguous()
+        out.shape != shape
+        or out.dtype != dtype
+        or out.device != x.device
+        or not out.is_contiguous()
     ):
         return None
     import deep_gemm
@@ -40,39 +39,3 @@ def try_bf16_projection(x, weight, dtype, *, out=None):
     ):
         return None
     return _run_bf16_projection(x, weight, dtype, out)
-
-
-def try_ppu_bf16_lm_head(hidden, weight, dtype, *, bias=None, out=None):
-    """Small-BF16-head opt-in: preserve the 8–32-row range and output dtype."""
-    if not (
-        _IS_SAIL
-        and hidden.is_cuda
-        and weight.is_cuda
-        and hidden.dtype == weight.dtype == torch.bfloat16
-        and hidden.ndim == weight.ndim == 2
-        and 8 <= hidden.shape[0] <= 32
-        and hidden.shape[1] == 5120
-        and tuple(weight.shape) == (129280, 5120)
-        and hidden.is_contiguous()
-        and weight.is_contiguous()
-        and hidden.device == weight.device
-        and bias is None
-        and dtype in (torch.bfloat16, torch.float32)
-    ):
-        return None
-    return _run_bf16_projection(hidden, weight, dtype, out)
-
-
-def try_large_lm_head(x, weight, dtype, *, out=None):
-    if (
-        torch.compiler.is_compiling()
-        or x.ndim != 2
-        or x.shape[1] != 5120
-        or not (
-            (dtype == torch.float32 and 1 <= x.shape[0] <= 2048)
-            or (dtype == torch.bfloat16 and (1 <= x.shape[0] <= 512 or x.shape[0] >= 768))
-        )
-        or weight.shape != (129280, 5120)
-    ):
-        return None
-    return try_bf16_projection(x, weight, dtype, out=out)

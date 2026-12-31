@@ -907,7 +907,9 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
     def test_ppu_mxfp4_target_gates(self):
         from sglang.kernels.ops.layernorm import mhc_mega
 
-        moe = SimpleNamespace(config=SimpleNamespace(hidden_size=5120), experts=object())
+        moe = SimpleNamespace(
+            config=SimpleNamespace(hidden_size=5120), experts=object()
+        )
         buf = SimpleNamespace(
             num_max_tokens_per_rank=4096,
             x=torch.empty((2048, 2560), dtype=torch.uint8),
@@ -917,19 +919,21 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
             patch.object(mhc_mega, "supports_routed_mxfp4_fusion", return_value=True),
             patch.object(mega_moe, "get_moe_a2a_backend") as backend,
             patch.object(mega_moe, "is_mega_moe_experts_ready", return_value=True),
-            patch.object(mega_moe, "_mega_moe_mma_type", return_value="mxf4xmxf4") as mma,
+            patch.object(
+                mega_moe, "_mega_moe_mma_type", return_value="mxf4xmxf4"
+            ) as mma,
             patch.object(mega_moe, "_mega_moe_buffer", return_value=buf),
         ):
             backend.return_value.is_megamoe.return_value = True
             target = mega_moe.ppu_mega_moe_mxfp4_target
             device = torch.device("cpu")
-            for rows in (0, 2049):
+            for rows in (0, 2049, mega_moe.MAX_PPU_MHC_ROUTED_MXFP4_ROWS + 1):
                 self.assertIsNone(target(moe, rows, device))
             owner, packed, sf = target(moe, 2048, device)
             self.assertIs(owner, buf)
             self.assertEqual(packed.data_ptr(), buf.x.data_ptr())
-            self.assertEqual(sf.shape, (2048, 160))
-            self.assertEqual(sf.dtype, torch.uint8)
+            self.assertEqual(sf.shape, (2048, 80))
+            self.assertEqual(sf.dtype, torch.uint16)
             buf.num_max_tokens_per_rank = 32
             self.assertIsNone(target(moe, 33, device))
             mma.return_value = "fp8xmxfp4"
@@ -944,7 +948,9 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
         dg.fp4_fp4_mega_moe = MagicMock()
         dg.fp8_fp4_mega_moe = MagicMock()
         experts = SimpleNamespace(mega_l1_weights=object(), mega_l2_weights=object())
-        buf = SimpleNamespace(x=object(), x_sf=object(), topk_idx=object(), topk_weights=object())
+        buf = SimpleNamespace(
+            x=object(), x_sf=object(), topk_idx=object(), topk_weights=object()
+        )
         x = torch.zeros((2, 5120), dtype=torch.bfloat16)
         ids = torch.tensor([[0, 1], [1, 0]])
         weights = torch.tensor([[0.5, 0.25], [0.75, 0.25]])
@@ -955,28 +961,56 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
             patch.object(mega_moe, "_is_sail", True),
             patch.object(mega_moe, "_mega_moe_global_tokens_hint", return_value=None),
             patch.object(mega_moe, "_mega_moe_mma_type") as mma,
-            patch.object(mega_moe, "_configure_mega_moe_deep_gemm_num_sms", side_effect=lambda _: nullcontext()),
+            patch.object(
+                mega_moe,
+                "_configure_mega_moe_deep_gemm_num_sms",
+                side_effect=lambda _: nullcontext(),
+            ),
         ):
             for capable in (False, True):
                 dg._C = SimpleNamespace(mega_moe_supports_topk_scale=capable)
-                for case, rows in (("original", x), ("view", x[:]), ("clone", x.clone()),
-                                   ("owner", x), ("count", x), ("format", x)):
+                for case, rows in (
+                    ("original", x),
+                    ("view", x[:]),
+                    ("clone", x.clone()),
+                    ("owner", x),
+                    ("count", x),
+                    ("format", x),
+                ):
                     with self.subTest(case=case, capable=capable):
-                        mma.return_value = "fp8xmxfp4" if case == "format" else "mxf4xmxf4"
+                        mma.return_value = (
+                            "fp8xmxfp4" if case == "format" else "mxf4xmxf4"
+                        )
                         n = 1 if case == "count" else 2
-                        target = SimpleNamespace(**vars(buf)) if case == "owner" else buf
+                        target = (
+                            SimpleNamespace(**vars(buf)) if case == "owner" else buf
+                        )
                         dg.mega_moe_pre_dispatch.reset_mock()
                         mega_moe.run_mega_routed_experts(
-                            experts, rows, ids[:n], weights[:n], hidden_size=5120,
-                            intermediate_size=128, top_k=2, num_tokens=n,
-                            routed_scaling_factor=2.0, buf=target,
+                            experts,
+                            rows,
+                            ids[:n],
+                            weights[:n],
+                            hidden_size=5120,
+                            intermediate_size=128,
+                            top_k=2,
+                            num_tokens=n,
+                            routed_scaling_factor=2.0,
+                            buf=target,
                         )
                         dg.mega_moe_pre_dispatch.assert_called_once()
                         sent = dg.mega_moe_pre_dispatch.call_args
-                        self.assertIs(sent.kwargs.get("prequant_x_sf"), sf if case == "original" else None)
+                        self.assertIs(
+                            sent.kwargs.get("prequant_x_sf"),
+                            sf if case == "original" else None,
+                        )
                         fused = capable and case != "format"
-                        self.assertEqual(sent.kwargs.get("topk_scale"), 2.0 if fused else None)
-                        torch.testing.assert_close(sent.args[2], weights[:n] * (1 if fused else 2))
+                        self.assertEqual(
+                            sent.kwargs.get("topk_scale"), 2.0 if fused else None
+                        )
+                        torch.testing.assert_close(
+                            sent.args[2], weights[:n] * (1 if fused else 2)
+                        )
 
     @unittest.skipIf(
         is_sail(),
@@ -2200,6 +2234,67 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                 intermediate_hidden=256,
                 mma_type="fp8xfp4",
             )
+
+    def test_forward_mega_moe_defers_or_adds_shared_once(self):
+        # Medium #2: the producer defers the replicated shared add only when every
+        # gate holds; otherwise it adds shared into the routed rows exactly once.
+        from sglang.srt.layers.moe.mega_moe import DeferredSharedOutput
+
+        hidden = torch.randn(3, 4, dtype=torch.bfloat16)
+        routed = torch.randn(3, 4, dtype=torch.bfloat16)
+        shared = torch.randn(3, 4, dtype=torch.bfloat16)
+        original = routed.clone()
+        expected = original + shared
+        moe = SimpleNamespace(
+            alt_stream=None,
+            mega_shared_l1_weights=None,
+            num_fused_shared_experts=0,
+            experts=SimpleNamespace(),
+            _forward_shared_experts=lambda hs: shared,
+        )
+
+        def run(leave_output_sum, *, sail, flag, probe):
+            rows = routed.clone()
+            with (
+                patch.object(mega_moe, "_use_amd_flydsl_mega_moe", return_value=False),
+                patch.object(
+                    mega_moe,
+                    "_record_mega_moe_recv_counts",
+                    return_value=nullcontext(),
+                ),
+                patch.object(mega_moe, "_run_mega_routed", return_value=rows),
+                patch.object(mega_moe, "_is_sail", sail),
+                patch.object(
+                    mega_moe, "mega_mhc_supports_shared_expert", return_value=probe
+                ),
+                envs.SGLANG_SAIL_OPT_DSV41_MEGA_MHC_SHARED_ADD.override(flag),
+            ):
+                out = mega_moe.forward_mega_moe(
+                    moe, hidden, leave_output_sum=leave_output_sum
+                )
+            return out, rows
+
+        # Enabled: a lightweight carrier rides the seam, routed rows untouched.
+        out, rows = run(True, sail=True, flag=True, probe=True)
+        self.assertIsInstance(out, DeferredSharedOutput)
+        self.assertIs(out.routed, rows)
+        self.assertIs(out.shared, shared)
+        torch.testing.assert_close(rows, original, atol=0, rtol=0)
+
+        # Each off-gate restores a plain tensor with shared added exactly once.
+        off_gates = [
+            dict(leave_output_sum=False, sail=True, flag=True, probe=True),
+            dict(leave_output_sum=True, sail=False, flag=True, probe=True),
+            dict(leave_output_sum=True, sail=True, flag=False, probe=True),
+            dict(leave_output_sum=True, sail=True, flag=True, probe=False),
+        ]
+        for gates in off_gates:
+            with self.subTest(**gates):
+                out, rows = run(**gates)
+                self.assertIsInstance(out, torch.Tensor)
+                self.assertNotIsInstance(out, DeferredSharedOutput)
+                self.assertIs(out, rows)
+                torch.testing.assert_close(out, expected, atol=0, rtol=0)
 
 
 if __name__ == "__main__":

@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import collections
 import logging
+import threading
 import time
+from contextlib import contextmanager
 from enum import Enum
-from typing import TYPE_CHECKING, Callable, Iterable, List, Optional
+from typing import TYPE_CHECKING, Callable, Iterable, List, Optional, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +52,7 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_lora,
     get_platform,
+    get_schedule,
 )
 from sglang.srt.utils import (
     cpu_has_amx_support,
@@ -206,6 +209,127 @@ def _prefer_triton_a16w16(x: torch.Tensor, weight: torch.Tensor) -> bool:
 
 
 _is_ppu = is_sail()
+_SAIL_12BIT_PREPACK = None
+_SAIL_12BIT_ALLOC = None
+
+
+def _get_sail_12bit_prepack():
+    global _SAIL_12BIT_PREPACK
+    if _SAIL_12BIT_PREPACK is None:
+        from sglang.srt.hardware_backend.sail.bf16_12bit_weights import (
+            prepack_sail_12bit_dense,
+        )
+
+        _SAIL_12BIT_PREPACK = prepack_sail_12bit_dense
+    return _SAIL_12BIT_PREPACK
+
+
+def _get_sail_12bit_alloc():
+    global _SAIL_12BIT_ALLOC
+    if _SAIL_12BIT_ALLOC is None:
+        from sglang.srt.hardware_backend.sail.bf16_12bit_weights import (
+            try_sail_12bit_dense_alloc,
+        )
+
+        _SAIL_12BIT_ALLOC = try_sail_12bit_dense_alloc
+    return _SAIL_12BIT_ALLOC
+
+
+def _try_ppu_12bit_bf16_gemm(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: Optional[torch.Tensor] = None,
+) -> Optional[torch.Tensor]:
+    if not (
+        _is_ppu
+        and envs.SGLANG_SAIL_12BIT_BF16_WEIGHTS.get()
+        and (bias is None or (bias.ndim == 1 and bias.dtype == torch.bfloat16))
+        and x.ndim >= 1
+        and x.shape[-1] > 0
+        and x.is_cuda
+        and x.dtype == torch.bfloat16
+        and type(weight.data) is torch.Tensor
+        and weight.dtype == torch.bfloat16
+        and not x.requires_grad
+        and not weight.requires_grad
+        and (bias is None or not bias.requires_grad)
+        and not torch.compiler.is_compiling()
+    ):
+        return None
+    x_shapes = x.shape
+    m = x.numel() // x_shapes[-1]
+    if not (1 <= m <= 32):
+        return None
+    out_12bit = _get_sail_12bit_alloc()(x.reshape(m, x_shapes[-1]), weight, bias=bias)
+    if out_12bit is None:
+        return None
+    return out_12bit.view(*x_shapes[:-1], weight.shape[0])
+
+
+def _is_parallel_lm_head(layer: torch.nn.Module) -> bool:
+    return any(cls.__name__ == "ParallelLMHead" for cls in type(layer).__mro__)
+
+
+_SAIL_12BIT_DEFER_TLS = threading.local()
+
+
+def _is_sail_12bit_prepack_deferred() -> bool:
+    return getattr(_SAIL_12BIT_DEFER_TLS, "depth", 0) > 0
+
+
+@contextmanager
+def defer_sail_12bit_prepack():
+    """Suppress 12-bit prepacking while a loader invokes
+    ``process_weights_after_loading`` on uninitialized parameters."""
+    depth = getattr(_SAIL_12BIT_DEFER_TLS, "depth", 0)
+    _SAIL_12BIT_DEFER_TLS.depth = depth + 1
+    try:
+        yield
+    finally:
+        _SAIL_12BIT_DEFER_TLS.depth = depth
+
+
+def _cpu_offload_disables_sail_12bit_prepack() -> bool:
+    """Skip GPU 12-bit prepacking when CPU/group weight offload is active."""
+    try:
+        offload = get_exec().offload
+        return (getattr(offload, "cpu_offload_gb", 0) or 0) > 0 or (
+            getattr(offload, "offload_group_size", 0) or 0
+        ) > 0
+    except ValueError:
+        return False
+
+
+def _lm_head_skips_sail_12bit_prepack(layer: torch.nn.Module) -> bool:
+    """Skip prepacking LM heads that bypass the 12-bit kernel (FP32 / RL)."""
+    if getattr(layer, "_sail_12bit_skip_prepack", False):
+        return True
+    try:
+        exec_cfg = get_exec()
+        if getattr(exec_cfg.features, "enable_fp32_lm_head", False) or (
+            getattr(exec_cfg.deterministic, "rl_on_policy_target", None) is not None
+        ):
+            return True
+    except ValueError:
+        pass
+    try:
+        from sglang.srt.runtime_context import process_model_config
+
+        model_config = process_model_config()
+        for cfg in (
+            getattr(model_config, "hf_config", None),
+            getattr(model_config, "hf_text_config", None),
+        ):
+            if cfg is not None and (
+                getattr(cfg, "enable_lm_head_fp32", False)
+                or getattr(cfg, "enable_lm_head_output_fp32", False)
+            ):
+                return True
+    except Exception:
+        pass
+    return False
+
+
 # PPU1.0 (SM80, e.g. 810E) and later satisfy DeepGEMM's own configurer floor
 # (sm_version >= 80); the switch below is what actually gates the BF16 path.
 _PPU_BF16_DENSE_MIN_SM = 80
@@ -264,14 +388,29 @@ def _is_k_major_bf16_dense(x, weight, bias) -> bool:
     return n % 2 == 0 and k % 16 == 0 and x.shape[-1] == k and x.device == weight.device
 
 
-def _ppu_gemm_nt_bf16_fake(A: torch.Tensor, B: torch.Tensor, C: torch.Tensor) -> None:
+def _ppu_gemm_nt_bf16_fake(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    C: torch.Tensor,
+    warmup_m_list: Optional[List[int]] = None,
+) -> None:
     # Fake impl for export/tracing: C is mutated in place, nothing to return.
     return None
 
 
 @register_custom_op(mutates_args=["C"], fake_impl=_ppu_gemm_nt_bf16_fake)
-def _ppu_gemm_nt_bf16(A: torch.Tensor, B: torch.Tensor, C: torch.Tensor) -> None:
-    deep_gemm_wrapper.gemm_nt_bf16bf16bf16(A, B, C)
+def _ppu_gemm_nt_bf16(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    C: torch.Tensor,
+    warmup_m_list: Optional[List[int]] = None,
+) -> None:
+    if warmup_m_list is None:
+        deep_gemm_wrapper.gemm_nt_bf16bf16bf16(A, B, C)
+    else:
+        deep_gemm_wrapper.gemm_nt_bf16bf16bf16(
+            A, B, C, warmup_m_list=tuple(warmup_m_list)
+        )
 
 
 @register_custom_op(mutates_args=["C"], fake_impl=_ppu_gemm_nt_bf16_fake)
@@ -281,21 +420,89 @@ def _ppu_decode_router_gemm_nt_bf16(
     deep_gemm_wrapper.gemm_nt_bf16bf16bf16(A, B, C, warmup_m_list=tuple(range(2, 33)))
 
 
+def _bounded_gemm_warmup_m_list() -> tuple[int, ...]:
+    """Configured serving/capture row sizes for bounded-warmup BF16 routes
+    (Engram WKV, indexer weights_proj).
+
+    The generic dense precompile sweeps every M up to 16K+, which delays the
+    first eligible call even for decode. Bound these routes to the configured
+    decode/verify/prefill sizes; other row counts compile on demand at launch.
+    """
+    rows = {1}
+    try:
+        schedule = get_schedule()
+        for value in (
+            schedule.max_running_requests,
+            schedule.chunked_prefill_size,
+            schedule.max_prefill_tokens,
+        ):
+            if isinstance(value, int) and value > 0:
+                rows.add(value)
+    except ValueError:
+        pass
+    try:
+        graph = get_exec().graph.cuda_graph_config
+    except ValueError:
+        graph = None
+    if graph is not None:
+        for phase in (graph.decode, graph.prefill):
+            for bs in phase.bs or ():
+                if isinstance(bs, int) and bs > 0:
+                    rows.add(bs)
+            if isinstance(phase.max_bs, int) and phase.max_bs > 0:
+                rows.add(phase.max_bs)
+    try:
+        from sglang.srt.runtime_context import max_decode_batch_tokens
+
+        rows.add(int(max_decode_batch_tokens()))
+    except ValueError:
+        pass
+    return tuple(sorted(rows))
+
+
+@register_custom_op(mutates_args=["C"], fake_impl=_ppu_gemm_nt_bf16_fake)
+def _ppu_engram_wkv_gemm_nt_bf16(
+    A: torch.Tensor, B: torch.Tensor, C: torch.Tensor
+) -> None:
+    deep_gemm_wrapper.gemm_nt_bf16bf16bf16(
+        A, B, C, warmup_m_list=_bounded_gemm_warmup_m_list()
+    )
+
+
+@register_custom_op(mutates_args=["C"], fake_impl=_ppu_gemm_nt_bf16_fake)
+def _ppu_indexer_weights_gemm_nt_bf16(
+    A: torch.Tensor, B: torch.Tensor, C: torch.Tensor
+) -> None:
+    deep_gemm_wrapper.gemm_nt_bf16bf16bf16(
+        A, B, C, warmup_m_list=_bounded_gemm_warmup_m_list()
+    )
+
+
 # Counters used as evidence for the DeepGEMM bf16 dense route:
-#   hit      - the DeepGEMM kernel was called successfully
-#   fallback - the switch is on but the shape/dtype gate did not match; every
-#              bias-carrying layer lands here by construction
-#              (see _is_k_major_bf16_dense), behaviour is acblas
-#   error    - the kernel raised and we fell back; this is a DEFECT signal and
-#              must be 0 in a validation run
+#   hit        - the DeepGEMM kernel was called successfully
+#   logged_hit - log_hits=True successes only; throttles the SAIL-DG-BF16-HIT
+#                marker so quiet default-on routes cannot swallow it
+#   fallback   - the switch is on but the shape/dtype gate did not match; every
+#                bias-carrying layer lands here by construction
+#                (see _is_k_major_bf16_dense), behaviour is acblas
+#   error      - the kernel raised and we fell back; this is a DEFECT signal and
+#                must be 0 in a validation run
 def _ppu_bf16_dense_stats():
     return get_buffer(
-        "sail_bf16_dense_stats", lambda: {"hit": 0, "fallback": 0, "error": 0}
+        "sail_bf16_dense_stats",
+        lambda: {"hit": 0, "logged_hit": 0, "fallback": 0, "error": 0},
     )
 
 
 def _ppu_bf16_dense_linear(
-    x: torch.Tensor, weight: torch.Tensor, *, decode_only: bool = False
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    decode_only: bool = False,
+    engram_wkv: bool = False,
+    indexer_weights: bool = False,
+    log_hits: bool = True,
+    warmup_m_list: Optional[Sequence[int]] = None,
 ) -> torch.Tensor:
     # `bias` is deliberately not accepted: the gate only routes bias-free
     # layers so the GEMM result is the final result.
@@ -311,8 +518,19 @@ def _ppu_bf16_dense_linear(
     try:
         if decode_only:
             _ppu_decode_router_gemm_nt_bf16(x.view(-1, x_shapes[-1]), weight, out)
-        else:
+        elif engram_wkv:
+            _ppu_engram_wkv_gemm_nt_bf16(x.view(-1, x_shapes[-1]), weight, out)
+        elif indexer_weights:
+            _ppu_indexer_weights_gemm_nt_bf16(x.view(-1, x_shapes[-1]), weight, out)
+        elif warmup_m_list is None:
             _ppu_gemm_nt_bf16(x.view(-1, x_shapes[-1]), weight, out)
+        else:
+            _ppu_gemm_nt_bf16(
+                x.view(-1, x_shapes[-1]),
+                weight,
+                out,
+                warmup_m_list=list(warmup_m_list),
+            )
     except Exception as exc:  # noqa: BLE001
         # Never take the server down on an opt-in path: count it, log once with
         # the failing shape, and serve this layer from acblas instead.
@@ -339,21 +557,112 @@ def _ppu_bf16_dense_linear(
         exc.__cause__ = None
         exc.__context__ = None
         return F.linear(x, weight)
-    _ppu_bf16_dense_stats()["hit"] += 1
+    stats = _ppu_bf16_dense_stats()
+    stats["hit"] += 1
     # SAIL-DG-BF16-HIT is the kernel-hit evidence marker used by the 810E
-    # validation; keep the message and cadence stable.
-    if (
-        _ppu_bf16_dense_stats()["hit"] <= 20
-        or _ppu_bf16_dense_stats()["hit"] % 500 == 0
-    ):
-        logger.warning(
-            "SAIL-DG-BF16-HIT n=%s M=%s N=%s K=%s",
-            _ppu_bf16_dense_stats()["hit"],
-            m,
-            weight.shape[0],
-            weight.shape[1],
-        )
+    # validation; keep the message and cadence stable. The cadence counts only
+    # log_hits=True calls so quiet default-on routes (indexer weights_proj)
+    # cannot swallow later markers; n still reports the aggregate hit count.
+    if log_hits:
+        stats["logged_hit"] += 1
+        if stats["logged_hit"] <= 20 or stats["logged_hit"] % 500 == 0:
+            logger.warning(
+                "SAIL-DG-BF16-HIT n=%s M=%s N=%s K=%s",
+                stats["hit"],
+                m,
+                weight.shape[0],
+                weight.shape[1],
+            )
     return out.view(*x_shapes[:-1], -1)
+
+
+def sail_deepgemm_bf16_linear(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    min_sm: int = 89,
+    warmup_m_list: Optional[Sequence[int]] = None,
+    out: Optional[torch.Tensor] = None,
+    out_dtype: Optional[torch.dtype] = None,
+) -> Optional[torch.Tensor]:
+    """Route a bias-free 2-D BF16 projection to DeepGEMM on SAIL, or return None.
+
+    ``warmup_m_list`` optionally bounds the DeepGEMM JIT precompile sweep to
+    the caller's supported row counts; passing ``None`` keeps the generic dense
+    warmup behaviour for existing callers. ``out`` and ``out_dtype`` optionally
+    write into a caller-supplied buffer and/or request ``torch.float32`` output.
+    """
+    if not (
+        _is_ppu
+        and _PPU_BF16_DENSE_DEVICE_SM >= min_sm
+        and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
+        and get_bf16_gemm_backend().is_auto()
+        and not is_batch_invariant_mode_enabled()
+        and not torch.compiler.is_compiling()
+        and x.is_cuda
+        and x.dim() == 2
+        and weight.dim() == 2
+        and x.shape[0] > 0
+        and weight.shape[0] > 0
+        and x.data_ptr() % 16 == 0
+        and weight.data_ptr() % 16 == 0
+        and _is_k_major_bf16_dense(x, weight, None)
+    ):
+        return None
+    if out is None and out_dtype is None:
+        # Default-on route: log_hits=False keeps the success marker quiet during
+        # ordinary serving so it cannot consume the generic dense cadence.
+        if warmup_m_list is None:
+            return _ppu_bf16_dense_linear(x, weight, log_hits=False)
+        bounded_m_list = tuple(sorted({int(m) for m in warmup_m_list}))
+        return _ppu_bf16_dense_linear(
+            x, weight, warmup_m_list=bounded_m_list, log_hits=False
+        )
+
+    target_dtype = out_dtype if out_dtype is not None else torch.bfloat16
+    if target_dtype not in (torch.bfloat16, torch.float32):
+        return None
+    m, n = x.shape[0], weight.shape[0]
+    if out is not None and not (
+        out.dtype == target_dtype
+        and out.shape == (m, n)
+        and out.is_contiguous()
+        and out.device == x.device
+        and out.data_ptr() % 16 == 0
+    ):
+        return None
+    dst = (
+        out
+        if out is not None
+        else torch.empty((m, n), dtype=target_dtype, device=x.device)
+    )
+    try:
+        if target_dtype == torch.float32:
+            deep_gemm_wrapper.gemm_nt_bf16bf16f32(x, weight, dst)
+        elif warmup_m_list is None:
+            _ppu_gemm_nt_bf16(x, weight, dst)
+        else:
+            bounded_m_list = sorted({int(row) for row in warmup_m_list})
+            _ppu_gemm_nt_bf16(x, weight, dst, warmup_m_list=bounded_m_list)
+    except Exception as exc:  # noqa: BLE001
+        stats = _ppu_bf16_dense_stats()
+        stats["error"] += 1
+        if stats["error"] == 1:
+            logger.warning(
+                "DeepGEMM bf16 linear fallback (M=%s N=%s K=%s out_dtype=%s): %s",
+                m,
+                n,
+                weight.shape[1],
+                target_dtype,
+                exc,
+            )
+        dst = None
+        exc.with_traceback(None)
+        exc.__cause__ = None
+        exc.__context__ = None
+        return None
+    _ppu_bf16_dense_stats()["hit"] += 1
+    return dst
 
 
 class Bf16GemmBackend(Enum):
@@ -846,6 +1155,10 @@ def _bf16_gemm_dispatch_impl(
     bias: Optional[torch.Tensor],
     addend: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
+    output = _try_ppu_12bit_bf16_gemm(x, weight, bias)
+    if output is not None:
+        return output if addend is None else output.add_(addend)
+
     output = _bf16_low_m_autotune(x, weight, bias)
     if output is not None:
         return output if addend is None else output.add_(addend)
@@ -1061,6 +1374,160 @@ def _unquantized_lm_heads(model: torch.nn.Module):
             yield module
 
 
+_SAIL_12BIT_FUSED_PROJECTIONS = (
+    ("_fused_in_proj_weight", ("in_proj_qkvz", "in_proj_ba")),
+    ("qkv_gate_weight", ("qkv_proj", "g_proj")),
+)
+_SAIL_12BIT_DIRECT_DISPATCH_LINEARS = (
+    "pre_expert_proj",
+    "post_expert_proj",
+)
+
+
+def _finalize_sail_12bit_fused_projections(
+    model: torch.nn.Module, seen: Optional[set[int]] = None
+) -> None:
+    """Prepack fused/direct-dispatch BF16 decode projections and drop shadowed copies.
+
+    Models such as Qwen3.5/Qwen4Exp GDN (``_fused_in_proj_weight``) and
+    Step5Attention (``qkv_gate_weight``) execute decode GEMMs on a merged BF16
+    tensor that shadows the underlying sub-projection ``Parameter`` weights,
+    while MuseSpark1xMoE routes plain ``nn.Linear`` layers
+    (``pre_expert_proj`` / ``post_expert_proj``, without ``quant_method``)
+    directly into ``bf16_gemm_dispatch``. Finalizing them here keeps VRAM
+    accounting accurate before KV-cache sizing and inside
+    ``GPU_MEMORY_TYPE_WEIGHTS``.
+    """
+    from sglang.srt.hardware_backend.sail.bf16_12bit_weights import (
+        _evict_tensor_cache,
+    )
+
+    prepack = _get_sail_12bit_prepack()
+    for _, module in model.named_modules():
+        for fused_attr, shadowed_attrs in _SAIL_12BIT_FUSED_PROJECTIONS:
+            fused = getattr(module, fused_attr, None)
+            if (
+                not isinstance(fused, torch.Tensor)
+                or type(fused.data) is not torch.Tensor
+                or not fused.is_cuda
+                or fused.ndim != 2
+                or fused.dtype != torch.bfloat16
+            ):
+                continue
+            for sub_attr in shadowed_attrs:
+                sub = getattr(module, sub_attr, None)
+                sub_w = getattr(sub, "weight", None)
+                if isinstance(sub_w, torch.Tensor):
+                    _evict_tensor_cache(sub_w)
+                    if seen is not None:
+                        seen.add(id(sub_w))
+            if seen is None or id(fused) not in seen:
+                if seen is not None:
+                    seen.add(id(fused))
+                prepack(fused)
+        for linear_attr in _SAIL_12BIT_DIRECT_DISPATCH_LINEARS:
+            sub = getattr(module, linear_attr, None)
+            if (
+                not isinstance(sub, torch.nn.Linear)
+                or getattr(sub, "quant_method", None) is not None
+            ):
+                continue
+            sub_w = getattr(sub, "weight", None)
+            if (
+                isinstance(sub_w, torch.Tensor)
+                and not sub_w.requires_grad
+                and type(sub_w.data) is torch.Tensor
+                and sub_w.is_cuda
+                and sub_w.ndim == 2
+                and sub_w.dtype == torch.bfloat16
+                and (seen is None or id(sub_w) not in seen)
+            ):
+                if seen is not None:
+                    seen.add(id(sub_w))
+                prepack(sub_w)
+
+
+def finalize_sail_12bit_model_weights(model: torch.nn.Module) -> None:
+    """Prepack all eligible BF16 dense and LM-head weights after a deferred load.
+
+    Used by loaders (``ShardedStateLoader``, ``PreshardedModelLoader``,
+    ``RemoteModelLoader._load_model_from_remote_kv``) that call
+    ``process_weights_after_loading`` before copying checkpoint tensors into
+    ``param.data`` (which does not bump ``_version``).
+    """
+    if (
+        not _is_ppu
+        or not envs.SGLANG_SAIL_12BIT_BF16_WEIGHTS.get()
+        or _cpu_offload_disables_sail_12bit_prepack()
+        or _is_sail_12bit_prepack_deferred()
+    ):
+        return
+    seen: set[int] = set()
+    _finalize_sail_12bit_fused_projections(model, seen)
+    for _, module in model.named_modules():
+        quant_method = getattr(module, "quant_method", None)
+        if isinstance(quant_method, UnquantizedLinearMethod):
+            if _is_parallel_lm_head(module) and _lm_head_skips_sail_12bit_prepack(
+                module
+            ):
+                continue
+            weight = getattr(module, "weight", None)
+            if (
+                weight is not None
+                and id(weight) not in seen
+                and type(weight.data) is torch.Tensor
+                and weight.is_cuda
+                and weight.dtype == torch.bfloat16
+            ):
+                seen.add(id(weight))
+                _get_sail_12bit_prepack()(weight)
+    for head in _unquantized_lm_heads(model):
+        if _lm_head_skips_sail_12bit_prepack(head):
+            continue
+        weight = getattr(head, "weight", None)
+        if (
+            weight is not None
+            and id(weight) not in seen
+            and type(weight.data) is torch.Tensor
+            and weight.is_cuda
+            and weight.dtype == torch.bfloat16
+        ):
+            seen.add(id(weight))
+            _get_sail_12bit_prepack()(weight)
+
+
+def finalize_sail_12bit_tied_lm_head(model: torch.nn.Module) -> None:
+    """Prepack tied unquantized ``lm_head`` embeddings and fused decode projections.
+
+    For models with ``tie_word_embeddings=True``, ``lm_head`` is a
+    ``VocabParallelEmbedding`` (not ``ParallelLMHead``), so its quant method
+    cannot distinguish it from a plain input embedding. Fused non-Parameter
+    decode projections (e.g. ``_fused_in_proj_weight``, ``qkv_gate_weight``)
+    similarly bypass ``process_weights_after_loading`` while shadowing their
+    sub-projections. Finalizing both here keeps VRAM accounting accurate for
+    KV-cache sizing and memory-saver regions.
+    """
+    if (
+        not _is_ppu
+        or not envs.SGLANG_SAIL_12BIT_BF16_WEIGHTS.get()
+        or _cpu_offload_disables_sail_12bit_prepack()
+        or _is_sail_12bit_prepack_deferred()
+    ):
+        return
+    _finalize_sail_12bit_fused_projections(model)
+    for head in _unquantized_lm_heads(model):
+        if _is_parallel_lm_head(head) or _lm_head_skips_sail_12bit_prepack(head):
+            continue
+        weight = getattr(head, "weight", None)
+        if (
+            weight is not None
+            and type(weight.data) is torch.Tensor
+            and weight.is_cuda
+            and weight.dtype == torch.bfloat16
+        ):
+            _get_sail_12bit_prepack()(weight)
+
+
 def _log_gfx115_padding(model: torch.nn.Module) -> None:
     # Imported here to avoid an import cycle through sglang.srt.layers.quantization.
     from sglang.srt.layers.linear import LinearBase
@@ -1107,6 +1574,22 @@ class UnquantizedEmbeddingMethod(QuantizeMethodBase):
         layer.register_parameter("weight", weight)
         set_weight_attrs(weight, extra_weight_attrs)
 
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        weight = getattr(layer, "weight", None)
+        if (
+            _is_ppu
+            and envs.SGLANG_SAIL_12BIT_BF16_WEIGHTS.get()
+            and not _is_sail_12bit_prepack_deferred()
+            and _is_parallel_lm_head(layer)
+            and weight is not None
+            and type(weight.data) is torch.Tensor
+            and weight.is_cuda
+            and weight.dtype == torch.bfloat16
+            and not _cpu_offload_disables_sail_12bit_prepack()
+            and not _lm_head_skips_sail_12bit_prepack(layer)
+        ):
+            _get_sail_12bit_prepack()(weight)
+
     def apply(
         self,
         layer: torch.nn.Module,
@@ -1117,6 +1600,22 @@ class UnquantizedEmbeddingMethod(QuantizeMethodBase):
 
     def embedding(self, layer: torch.nn.Module, input_: torch.Tensor) -> torch.Tensor:
         return F.embedding(input_, layer.weight)
+
+
+def try_ppu_engram_wkv_bf16(
+    layer: torch.nn.Module, x: torch.Tensor
+) -> Optional[torch.Tensor]:
+    """Use the default SAIL BF16 GEMM for an eligible Engram WKV projection."""
+    if (
+        _PPU_BF16_DENSE_DEVICE_SM == 89
+        and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
+        and get_bf16_gemm_backend().is_auto()
+        and not is_batch_invariant_mode_enabled()
+        and isinstance(layer.quant_method, UnquantizedLinearMethod)
+        and _is_k_major_bf16_dense(x, layer.weight, layer.bias)
+    ):
+        return _ppu_bf16_dense_linear(x, layer.weight, engram_wkv=True)
+    return None
 
 
 class UnquantizedLinearMethod(LinearMethodBase):
@@ -1174,6 +1673,19 @@ class UnquantizedLinearMethod(LinearMethodBase):
             and tuple(layer.weight.shape) in _gfx950_fp8w_weight_shapes
             else None
         )
+        if (
+            _is_ppu
+            and envs.SGLANG_SAIL_12BIT_BF16_WEIGHTS.get()
+            and not _is_sail_12bit_prepack_deferred()
+            and type(layer.weight.data) is torch.Tensor
+            and layer.weight.is_cuda
+            and layer.weight.dtype == torch.bfloat16
+            and not _cpu_offload_disables_sail_12bit_prepack()
+            and not (
+                _is_parallel_lm_head(layer) and _lm_head_skips_sail_12bit_prepack(layer)
+            )
+        ):
+            _get_sail_12bit_prepack()(layer.weight)
 
     def apply(
         self,
@@ -1181,6 +1693,14 @@ class UnquantizedLinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        # Opt-in 12-bit PRMT-LUT8 decode GEMM (SGLANG_SAIL_12BIT_BF16_WEIGHTS=1)
+        # intentionally takes priority over the opt-in SGLANG_SAIL_DEEPGEMM_DENSE_BF16
+        # path below when both flags are enabled, falling back cleanly outside its
+        # decode shape/batch regime.
+        out_12bit = _try_ppu_12bit_bf16_gemm(x, layer.weight, bias)
+        if out_12bit is not None:
+            return out_12bit
+
         if (
             getattr(layer, "small_m_rowmajor", False)
             and bias is None
@@ -1261,9 +1781,46 @@ class UnquantizedLinearMethod(LinearMethodBase):
             and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
             and not is_batch_invariant_mode_enabled()
         )
-        if _ppu_bf16_dense_enabled() or layer_opt_in:
+        # The indexer weights_proj is routed only by its own dedicated switch
+        # and guards, never by the generic dense arm: flag off forces F.linear
+        # here even when the generic dense switch is on (the rollback promise
+        # is projection-only, other dense layers are unaffected), and flag on
+        # keeps the bounded-warmup DeepGEMM GEMM even when hooks/profiler
+        # instrumentation force the module call, so profiling measures the
+        # same projection as the raw-weight fast path. When the indexer's own
+        # guards decline (e.g. --bf16-gemm-backend=torch), the generic arm must
+        # not re-route the marked projection either.
+        indexer_marked = getattr(layer, "_dsv41_indexer_weights_proj", False)
+        indexer_opt_in = (
+            indexer_marked
+            and envs.SGLANG_SAIL_OPT_DSV41_INDEXER_WEIGHTS_DEEPGEMM.get()
+            and _is_ppu
+            and _PPU_BF16_DENSE_DEVICE_SM >= 89
+            and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
+            and get_bf16_gemm_backend().is_auto()
+            and not is_batch_invariant_mode_enabled()
+            and not torch.compiler.is_compiling()
+            and x.is_cuda
+            # Same 16-byte base-pointer guards as _sail_deepgemm_bf16_linear:
+            # a contiguous view with an unaligned base pointer that the
+            # raw-weight fast path declined must fall back to F.linear here
+            # too, not route back into the same DeepGEMM kernel.
+            and x.data_ptr() % 16 == 0
+            and layer.weight.data_ptr() % 16 == 0
+        )
+        if (
+            indexer_opt_in
+            or (_ppu_bf16_dense_enabled() and not indexer_marked)
+            or layer_opt_in
+        ):
             if _is_k_major_bf16_dense(x, layer.weight, bias):
-                return _ppu_bf16_dense_linear(x, layer.weight, decode_only=layer_opt_in)
+                return _ppu_bf16_dense_linear(
+                    x,
+                    layer.weight,
+                    decode_only=layer_opt_in,
+                    indexer_weights=indexer_opt_in,
+                    log_hits=not indexer_opt_in,
+                )
             _ppu_bf16_dense_stats()["fallback"] += 1
 
         if bias is not None:

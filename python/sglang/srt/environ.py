@@ -389,6 +389,8 @@ class Envs:
     # ===================================================================
     # --admin-api-key when the flag is not given; the bundled clients send it as well.
     SGLANG_ADMIN_API_KEY = EnvStr(None, secret=True)
+    # Seconds for a benchmark to wait for its own local server to start.
+    SGLANG_BENCHMARK_SERVER_STARTUP_TIMEOUT = EnvPositiveInt(600)
     # Decompress request bodies tagged with `x-body-compressed`.
     SGLANG_ENABLE_REQUEST_DECOMPRESSION = EnvBool(False)
     # Override parsed request fields from headers.
@@ -453,6 +455,9 @@ class Envs:
     SGLANG_TEST_TI2I_INPUT_IMAGE = EnvStr(None)
     # Expand jit_kernel test grids to their full parameter ranges (nightly).
     SGLANG_JIT_KERNEL_RUN_FULL_TESTS = EnvBool(False)
+    # Turn the DSpark MegaAttention BF16 capability skips into failures, for
+    # runners whose FlashMLA wheel is expected to support BF16 decode output.
+    SGLANG_TEST_REQUIRE_FLASHMLA_MEGA_BF16 = EnvBool(False)
     SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK = EnvBool(False)
 
     # ===================================================================
@@ -665,6 +670,9 @@ class Envs:
     SGLANG_EXPERIMENT_PPU_DSV41_DRAFT_MARKOV_W2_COMPACT_CACHE = EnvBool(False)
     SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD = EnvBool(True)
     SGLANG_EXPERIMENT_PPU_DSV41_DRAFT_ANCHOR_W2_OVERLAP = EnvBool(False)
+    # Route-local opt-out for the DSpark Markov w2 SAIL DeepGEMM BF16 projection
+    # (project_bias and TP-sharded step_bias); set to 0 to keep F.linear.
+    SGLANG_SAIL_OPT_DSPARK_MARKOV_W2_DEEPGEMM = EnvBool(_default_sail)
     # Walk a vanilla rank-256 markov head with the fused int8 kernel in the folded
     # draft graph (sm_90, graph buckets bs <= 64); near-tie draft tokens can differ
     # from the bf16 walk.
@@ -677,7 +685,7 @@ class Envs:
     SGLANG_DSPARK_NVLINK_VOCAB_GATHER = EnvBool(True)
     SGLANG_DSPARK_ENABLE_MULTI_STREAM = EnvBool(True)
     SGLANG_EXPERIMENT_PPU_DSV41_DRAFT_QKVA_PACK = EnvBool(False)
-    SGLANG_EXPERIMENT_PPU_DSV41_DRAFT_ATTN_FP8_TILES = EnvBool(False)
+    SGLANG_EXPERIMENT_PPU_DSV41_DRAFT_ATTN_FP8_TILES = EnvBool(True)
     # Broadcast the compact ragged-verify token budget from TP rank0 so every
     # rank (incl. attention-CP ranks) picks the same cuda-graph tier.
     SGLANG_DSPARK_SYNC_VERIFY_BUDGET = EnvBool(False)
@@ -1813,6 +1821,7 @@ class Envs:
     SGLANG_OPT_ULTRA_EP_PPU = EnvBool(True)
     SGLANG_OPT_ULTRA_EP_PPU_REDUNDANT_PER_RANK = EnvInt(2)
     SGLANG_OPT_ULTRA_EP_PPU_MIN_TOKENS_PER_RANK = EnvInt(1024)
+    SGLANG_OPT_MEGA_MOE_SHARED_DOWN_SMS = EnvInt(0)
 
     # ===================================================================
     # Top-k kernels
@@ -2239,7 +2248,8 @@ class Envs:
     # fp4 compressed caches), "v41_new" (the same bytes interleaved per token, for
     # FlashMLA's 2026.09.30 kernels) or "auto" (v41 on SM100, v4 elsewhere).
     SGLANG_DSV4_KV_LAYOUT = EnvStr("v4")
-    # Use native E4M3 QK/PV for Mega Decode/Verify and 512-byte unit-scale KV.
+    # Native FP8 MegaAttention on SAIL. Prefill checks FlashMLA support
+    # separately from Decode and Target Verify.
     SGLANG_OPT_DSV41_MEGA_FP8 = EnvBool(False)
     # Compressed-cache layout under "v41": "auto" (fp4 for the fp4-rounded
     # ratio-1 / ratio-2 latents, fp8 for ratios 4 / 128), "fp8" or "fp4" for all.
@@ -2292,23 +2302,20 @@ class Envs:
     # Scheduler-side staging of shared host-table rows on GPUs without ATS
     # (engram_staging.py); pays off for large prefill batches.
     SGLANG_OPT_DSV41_ENGRAM_HOST_STAGING = EnvBool(False)
-    SGLANG_OPT_PPU_ENGRAM_WKV_BF16 = EnvBool(False)
+    # Opt-in SAIL DeepGEMM route for eligible Engram BF16 WKV projections.
+    # Disabled by default; set to 1 to enable.
+    SGLANG_SAIL_OPT_DSV41_ENGRAM_BF16_DEEPGEMM = EnvBool(False)
+    # Pack peer-read MXFP8 rows directly into the per-token FP8 WKV input.
     SGLANG_OPT_PPU_ENGRAM_PEER_FP8_WKV = EnvBool(False)
+    # Fuse the pending mHC post (including a deferred shared-expert add) with the
+    # Engram gate on SAIL. Enabled by default on SAIL; set to 0 to opt out.
+    SGLANG_SAIL_OPT_ENGRAM_POST_GATE = EnvBool(_default_sail)
     SGLANG_OPT_PPU_DSV41_SECOND_ENGRAM_POST_GATE = EnvBool(False)
     SGLANG_EXPERIMENT_PPU_DSV41_ENGRAM_WKV_LOOKAHEAD = EnvBool(True)
-    SGLANG_OPT_PPU_DSV41_LARGE_BF16_LM_HEAD = EnvBool(False)
-    SGLANG_OPT_PPU_DSV41_BF16_LM_HEAD = EnvBool(False)
-    SGLANG_OPT_PPU_DSPARK_BF16_MARKOV_W2 = EnvBool(False)
 
     # Kernels and indexer
     SGLANG_OPT_DSV4_Q_ONLY_ROPE_FREQ_REUSE = EnvBool(False)
     SGLANG_OPT_DEEPGEMM_HC_PRENORM = EnvBool(True)
-    # Use native E4M3 QK/PV for DSV4.1 Mega prefill on SAIL with a compatible
-    # FlashMLA wheel. The persistent KV cache and decode path are unchanged.
-    SGLANG_OPT_DSV41_MEGA_FP8_PREFILL = EnvBool(False)
-    # Use the uniform-FP8 packet QKV producer for fixed 128/256/512-row Verify and indexed
-    # Prefill (M >= 4096) with native FP8 MegaAttention prefill enabled.
-    SGLANG_EXPERIMENT_PPU_DSV41_FUSED_QKV_Q8 = EnvBool(False)
     # Auto-enable only on SAIL; requires vendor-supported SM80+ and MegaMHC API.
     SGLANG_OPT_DSV41_MEGA_MHC_PREFILL = EnvBool(_default_sail)
     SGLANG_OPT_PPU_MXFP4_PREFILL = EnvBool(False)
@@ -2318,21 +2325,31 @@ class Envs:
     SGLANG_OPT_PPU_MXFP4_PREFILL_SHARED_INPUT_2K = EnvBool(False)
     # Also fuse the MegaMHC boundary in decode and target-verify batches (SAIL default).
     SGLANG_OPT_DSV41_MEGA_MHC_DECODE = EnvBool(_default_sail)
-    # Experimental: quantize BF16 DSpark Draft context before fused Wv/O.
-    SGLANG_OPT_PPU_DSV41_DRAFT_DEEPGEMM_WV_O = EnvBool(False)
-    SGLANG_OPT_PPU_DSV41_DRAFT_MEGA_WV_O = EnvBool(False)
-    # Opt in only on SAIL SM89 with a compatible DeepGEMM shared-add kernel.
-    SGLANG_OPT_DSV41_MEGA_MHC_SHARED_ADD = EnvBoolWithAlias(
-        False, deprecated_name="SGLANG_EXPERIMENT_PPU_MHC_SHARED_ADD"
-    )
-    # Emit pre-quantized MXFP4 activations + E8M0 scales from MegaMHC into the MegaMoE workspace on SAIL SM89+.
+    # Fold the MegaMoE shared-expert residual add into the shifted MegaMHC boundary
+    # kernel on SAIL (DeepGEMM shared_expert extension). Enabled by default on SAIL;
+    # set to 0 to restore the explicit in-place add.
+    SGLANG_SAIL_OPT_DSV41_MEGA_MHC_SHARED_ADD = EnvBool(_default_sail)
+    # Strict-BF16 SAIL DSpark draft: route pure-SWA draft attention through the
+    # fused MegaAttention BF16 decode path. Enabled by default on SAIL SM89+; set
+    # to 0 to opt out. The flag alone does not select the fused path: it also
+    # needs --dsv4-attn-backend flashmla_mega (auto resolves to flashmla) and
+    # SGLANG_DSV4_KV_LAYOUT=auto or v41_new (the default v4 is not interleaved).
+    SGLANG_SAIL_DSPARK_MEGA_ATTN = EnvBool(_default_sail)
+    # Emit pre-quantized MXFP4 activations and E8M0 scales on SAIL SM89+.
     SGLANG_OPT_DSV41_MEGA_MHC_ROUTED_MXFP4 = EnvBool(_default_sail)
     # Emit per-token FP8 (E4M3 + FP32 row scale) alongside BF16 from MegaMHC on SAIL SM89+.
     SGLANG_OPT_DSV41_MEGA_MHC_TOKEN_FP8 = EnvBool(_default_sail)
     # Fuse the MegaMHC boundary on the actual SAIL interleave CP prefill batch.
     # The static cp_prefill exclusion still applies to decode and other strategies.
     SGLANG_OPT_DSV41_MEGA_MHC_CP_PREFILL = EnvBool(_default_sail)
+    SGLANG_OPT_PPU_DSV41_FUSED_OUTPUT_PROJECTION = EnvBool(False)
+    # Experimental: quantize BF16 DSpark Draft context before fused Wv/O.
+    SGLANG_OPT_PPU_DSV41_DRAFT_DEEPGEMM_WV_O = EnvBool(False)
+    SGLANG_OPT_PPU_DSV41_DRAFT_MEGA_WV_O = EnvBool(False)
     SGLANG_EXPERIMENT_PPU_DSV41_DRAFT_MHC_MATERIALIZE = EnvBool(False)
+    SGLANG_OPT_PPU_DSV41_DEEPGEMM_QKV = EnvBool(False)
+    SGLANG_EXPERIMENT_PPU_DSV41_FUSED_QKV_Q8 = EnvBool(False)
+    SGLANG_EXPERIMENT_PPU_DSV41_VERIFY_POSITIONS_REUSE = EnvBool(False)
     SGLANG_OPT_USE_TILELANG_MHC_PRE = EnvBool(True)
     SGLANG_OPT_USE_TILELANG_MHC_POST = EnvBool(True)
     SGLANG_OPT_USE_FLASHINFER_MHC = EnvBool(False)
@@ -2363,6 +2380,8 @@ class Envs:
     SGLANG_OPT_USE_PREFILL_LITE_TOPK = EnvBool(False)
     # Raise the per-rank prefill Indexer score tile limit to 2 GiB.
     SGLANG_OPT_DSV41_LARGE_PREFILL_SCORE_BUDGET = EnvBool(False)
+    # Select Indexer Top-K from candidate blocks. Requires SGLANG_OPT_DSV41_MEGA_FP8=1
+    # on SAIL SM89 and a shape accepted by supports_sail_block_topk().
     SGLANG_OPT_DSV41_INDEX_TOPK_FROM_BLOCKS = EnvBool(False)
     # DeepSeek-V4.1 eager prefill indexer top-k: select through the two-level
     # candidate structure (block maxima, then only the kept blocks) instead of a
@@ -2407,6 +2426,10 @@ class Envs:
     # DSv4.1 on SAIL SM89 with MegaAttention, attention TP=1 and DeepGEMM v41f_wv_o_proj.
     # Enabled by default on SAIL; set to 0 to opt out.
     SGLANG_OPT_V41F_WV_O = EnvBool(_default_sail)
+    # DSv4.1 indexer weights_proj on SAIL SM89+: DeepGEMM BF16 dense route.
+    # Enabled by default on SAIL; set to 0 to isolate this projection for
+    # accuracy comparisons or rollback.
+    SGLANG_SAIL_OPT_DSV41_INDEXER_WEIGHTS_DEEPGEMM = EnvBool(_default_sail)
     # M890P static FP8 layouts. Opt in before weight loading and graph capture.
     SGLANG_OPT_PPU_DSV41_PACKED_WO = EnvBool(False)
     SGLANG_OPT_PPU_DSV41_PACKED_SHARED = EnvBool(False)
@@ -2432,6 +2455,11 @@ class Envs:
     SGLANG_OPT_DSV41_TARGET_METADATA_EARLY = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
     )
+    # SAIL SM89+: fuse the tiny PyTorch elementwise/index metadata ops into
+    # single-launch Triton helpers: the target-verify uniform layout, the
+    # paged-indexer row prep shared by prefill/decode/verify, and the
+    # token_req_indices request-index repetition.
+    SGLANG_OPT_SAIL_DSV4_VERIFY_META_FUSE = EnvBool(_default_sail)
     SGLANG_EXPERIMENT_PPU_DSV41_EARLY_VERIFY_B64 = EnvBool(False)
     SGLANG_EXPERIMENT_PPU_DSV41_VERIFY_IDS_IN_PLACE = EnvBool(False)
     SGLANG_EXPERIMENT_PPU_DSPARK_FUSED_RELAY_B64 = EnvBool(False)
@@ -2898,6 +2926,10 @@ class Envs:
     # `apply()`, so unsetting it only rolls back eager calls; those captured
     # graphs need recapture or a process restart.
     SGLANG_SAIL_DEEPGEMM_DENSE_BF16 = EnvBool(False)
+    # Opt-in DeepGEMM BF16 route for unquantized lm_head projections on SAIL
+    # SM89+ (FP32-out target verify and BF16-out draft/standard lm_head).
+    # Disabled by default; set to 1 to enable.
+    SGLANG_SAIL_DEEPGEMM_LM_HEAD = EnvBool(False)
     # Online channel-wise FP8 W8A8 for eligible BF16 dense projections in the
     # Kimi-K3/K3.1 text decoder on SAIL/PPU (requires SM >= 89, JIT DeepGEMM,
     # and non-deterministic inference). Intended for long-context prefill
@@ -2913,6 +2945,10 @@ class Envs:
     SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16_MMA = EnvBool(False)
     # Opt-in SAIL SM89+ MXFP4 weights with per-token FP8 activations.
     SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8 = EnvBool(False)
+    # SAIL SM89+: route the DSpark draft attention's BF16 wo_a batched einsum
+    # (o [T,G,D] @ wo_a [G,R,D] -> [T,G,R]) to one token-major Triton GEMM
+    # instead of torch.einsum's acBLAS bmm + split-k reduction + permute copy.
+    SGLANG_OPT_SAIL_DSPARK_WO_A_BMM = EnvBool(_default_sail)
     # Manual W4A8 validation/benchmark controls (no effect on serving).
     SGLANG_TEST_PPU_W4A8 = EnvBool(False)
     SGLANG_TEST_PPU_W4A8_REAL_SHAPE = EnvBool(False)
@@ -2944,6 +2980,12 @@ class Envs:
     # Opt in to full causal attention for Qwen4 QSA models on SAIL. Requires
     # FA3 for both prefill and decode; this changes the model's sparse mask.
     SGLANG_SAIL_QSA_FA3_DENSE_ATTN = EnvBool(False)
+    # Opt-in near-lossless (rel_L2 <= 1e-4, max_abs_drop <= 1e-3) 12-bit
+    # PRMT-LUT8 BF16 weight compression on PPU SM89+ (25% HBM weight read
+    # bandwidth reduction; caches a 12-bit copy alongside native BF16 weights).
+    # When enabled, accelerates eligible BF16 dense/GDN linear projections
+    # and lm_head in the decode regime.
+    SGLANG_SAIL_12BIT_BF16_WEIGHTS = EnvBool(False)
     # QSA indexer prefill scoring: route the weight-free MQA logits through
     # the SAIL DeepGEMM fp8_mqa_avg_logits kernel (q/k are quantized to
     # fp8 e4m3 on the fly, dequant scales ride the kernel's q_scale/k_scales)

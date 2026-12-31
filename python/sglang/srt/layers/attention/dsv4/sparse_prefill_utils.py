@@ -36,12 +36,11 @@ from dataclasses import dataclass, field
 from typing import Dict, Optional, Tuple
 
 import torch
-import triton
-import triton.language as tl
 
 from sglang.kernels.jit.utils.common import is_sail_runtime
 from sglang.kernels.ops.attention.dsv4.dequant_k_cache import DIM_NOPE, DIM_ROPE
 from sglang.srt.environ import envs
+from sglang.srt.runtime_context import get_buffer
 from sglang.srt.utils.device import async_h2d
 
 # Bf16 workspace per-token width, matching ``dequantize_k_cache_paged_dsv4``'s
@@ -55,6 +54,7 @@ from sglang.kernels.ops.attention.dsv4.sparse_prefill_kernels import (
     build_swa_token_ids,
     combine_topk_swa_indices,
     combined_topk_width,
+    compact_paged_swa_indices,
 )
 
 
@@ -145,39 +145,11 @@ class CompressedGather:
     dequantized_source: Optional[tuple[int, int]] = None
 
 
-_ZERO_CACHE: dict[torch.device, tuple[torch.Tensor, torch.Tensor]] = {}
-
-
-def _cached_zeros(device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
-    pair = _ZERO_CACHE.get(device)
-    if pair is None:
-        pair = (
-            torch.zeros(2, dtype=torch.int32, device=device),
-            torch.zeros(1, dtype=torch.int64, device=device),
-        )
-        _ZERO_CACHE[device] = pair
-    return pair
-
-
-@triton.jit
-def _compact_paged_swa_bs1_kernel(
-    slots_ptr,
-    lens_ptr,
-    compact_ptr,
-    out_idx_ptr,
-    slots_stride,
-    W: tl.constexpr,
-    BLOCK_W: tl.constexpr,
-):
-    r = tl.program_id(0)
-    c = tl.arange(0, BLOCK_W)
-    in_w = c < W
-    slot = tl.load(slots_ptr + r * slots_stride + c, mask=in_w, other=-1)
-    swalen = tl.load(lens_ptr + r)
-    valid = in_w & (slot >= 0) & (c < swalen)
-    inv = (W - 1 + r) - c
-    tl.store(out_idx_ptr + r * W + c, tl.where(valid, inv, -1), mask=in_w)
-    tl.atomic_max(compact_ptr + inv, slot, mask=valid)
+def _cached_zeros(device: torch.device) -> torch.Tensor:
+    return get_buffer(
+        f"dsv4.paged_swa.zeros.{device}",
+        lambda: torch.zeros(2, dtype=torch.int32, device=device),
+    )
 
 
 def _compact_paged_swa(
@@ -270,6 +242,8 @@ class SparsePrefillChunkCache:
     # CP can leave a request with no query rows on this rank. Such requests
     # have no representative page-table row and must not be gathered.
     query_lens_cpu: Optional[list[int]] = None
+    # SAIL MegaAttention prefers [window | top-k] columns for L2 locality.
+    swa_first: bool = False
 
     @classmethod
     def build(
@@ -290,6 +264,7 @@ class SparsePrefillChunkCache:
         paged_swa: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
         seq_lens_cpu: Optional[list[int]] = None,
         query_lens_cpu: Optional[list[int]] = None,
+        swa_first: bool = False,
         compact_paged_swa: bool = False,
     ) -> "SparsePrefillChunkCache":
         """``query_lens`` / ``query_pos``: the rows this forward runs (the extend, or
@@ -307,36 +282,36 @@ class SparsePrefillChunkCache:
             assert swa_lengths.shape == (num_qo_tokens,)
             # Keep physical slots in newest-first order. Masked positions read
             # dummy row 0 and are excluded from the attention indices below.
+            # Avoid a synchronizing unique even for batches crossing 512 rows.
+            # Limit the per-program scan and only compact for at least 2x savings.
+            size = 0
             if (
                 compact_paged_swa
-                and num_reqs == 1
+                and 0 < num_reqs <= 64
+                and (swa_first or (num_reqs == 1 and slots.numel() <= 65_536))
+                and slots.is_cuda
                 and query_lens_cpu is not None
-                and len(query_lens_cpu) == 1
-                and query_lens_cpu[0] == num_qo_tokens
-                and num_qo_tokens > 0
-                and slots.numel() <= 65_536
-                and 2 * (num_qo_tokens + swa_window_size - 1) <= slots.numel()
+                and len(query_lens_cpu) == num_reqs
+                and sum(query_lens_cpu) == num_qo_tokens > 0
                 and slots.dtype == torch.int32
                 and slots.stride(1) == 1
                 and swa_lengths.is_contiguous()
             ):
-                base = num_qo_tokens + swa_window_size - 1
-                swa_token_ids = torch.zeros(base, dtype=torch.int32, device=device)
-                swa_indices = torch.empty(
-                    (num_qo_tokens, swa_window_size), dtype=torch.int32, device=device
+                size = num_qo_tokens + (num_reqs - query_lens_cpu.count(0)) * (
+                    swa_window_size - 1
                 )
-                _compact_paged_swa_bs1_kernel[(num_qo_tokens,)](
-                    slots,
-                    swa_lengths,
-                    swa_token_ids,
-                    swa_indices,
-                    slots.stride(0),
-                    W=swa_window_size,
-                    BLOCK_W=triton.next_power_of_2(swa_window_size),
-                    num_warps=4,
+            if 0 < 2 * size <= slots.numel():
+                swa_token_ids = torch.zeros(size, dtype=torch.int32, device=device)
+                swa_indices = torch.empty_like(
+                    slots, memory_format=torch.contiguous_format
+                )
+                compact_paged_swa_indices(
+                    query_start_loc, slots, swa_lengths, swa_token_ids, swa_indices
                 )
             else:
-                columns = torch.arange(swa_window_size, dtype=torch.int32, device=device)
+                columns = torch.arange(
+                    swa_window_size, dtype=torch.int32, device=device
+                )
                 valid = (slots >= 0) & (columns < swa_lengths[:, None])
                 safe_slots = torch.where(valid, slots, 0)
                 # Avoid synchronizing the stream to size a data-dependent unique
@@ -361,18 +336,22 @@ class SparsePrefillChunkCache:
                         swa_token_ids.numel(), device=device, dtype=torch.int32
                     ).view_as(slots)
                 else:
-                    swa_token_ids, inverse = torch.unique(safe_slots, return_inverse=True)
+                    swa_token_ids, inverse = torch.unique(
+                        safe_slots, return_inverse=True
+                    )
                 if not already_masked:
                     swa_indices = inverse.to(torch.int32).masked_fill_(~valid, -1)
-            if is_sail_runtime() and num_reqs == 1 and seq_lens.dtype == torch.int32:
-                z_i32_2, _ = _cached_zeros(device)
+            if num_reqs == 1 and seq_lens.dtype == torch.int32:
+                z_i32_2 = _cached_zeros(device)
                 swa_first_pos = z_i32_2[:1]
                 swa_gather_lens = z_i32_2[:1]
                 swa_offsets = z_i32_2
             else:
                 swa_first_pos = torch.zeros_like(seq_lens)
                 swa_gather_lens = torch.zeros_like(seq_lens)
-                swa_offsets = torch.zeros(num_reqs + 1, dtype=torch.int32, device=device)
+                swa_offsets = torch.zeros(
+                    num_reqs + 1, dtype=torch.int32, device=device
+                )
         elif request_window_layout is None:
             swa_token_ids, swa_first_pos, swa_gather_lens, swa_offsets = (
                 build_swa_token_ids(
@@ -414,11 +393,9 @@ class SparsePrefillChunkCache:
             swa_offsets=swa_offsets,
             swa_indices=swa_indices,
             swa_lengths=swa_lengths,
+            swa_first=swa_first,
         )
 
-        # The HIP OPUS backend reads both C0 fields immediately after build.
-        if not is_sail_runtime():
-            cache.ensure_c0()
         return cache
 
     def ensure_c0(self) -> tuple[torch.Tensor, torch.Tensor]:
@@ -445,6 +422,7 @@ class SparsePrefillChunkCache:
             topk=0,
             swa_indices=self.swa_indices,
             swa_lengths=self.swa_lengths,
+            swa_first=self.swa_first,
         )
         return self.c0_combined_indices, self.c0_combined_lens
 
@@ -569,6 +547,7 @@ class SparsePrefillChunkCache:
             topk=c128_max,
             swa_indices=self.swa_indices,
             swa_lengths=self.swa_lengths,
+            swa_first=self.swa_first,
         )
 
         gather = CompressedGather(
@@ -738,4 +717,5 @@ class SparsePrefillChunkCache:
             out_lens=gather.combined_lens,
             swa_indices=self.swa_indices,
             swa_lengths=self.swa_lengths,
+            swa_first=self.swa_first,
         )

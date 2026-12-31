@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Optional, Tuple
+from typing import TYPE_CHECKING, Optional, Tuple, Union
 
 import torch
 
@@ -19,6 +19,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
+    get_parallel,
     get_platform,
     max_prefill_buffer_tokens,
 )
@@ -29,7 +30,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 HEAD_DIM = 512
-logger = logging.getLogger(__name__)
 
 
 def interleave_query_rows(x: torch.Tensor, num_heads: int) -> torch.Tensor:
@@ -141,7 +141,11 @@ class DeepseekV4MegaAttnBackend(DeepseekV4AttnBackend):
 
     @property
     def native_fp8(self) -> bool:
-        return envs.SGLANG_OPT_DSV41_MEGA_FP8.get()
+        # The paged kernel requires uniform KV. Sparse Prefill can also
+        # gather interleaved packed KV before entering its own kernel.
+        return (
+            envs.SGLANG_OPT_DSV41_MEGA_FP8.get() and self.token_to_kv_pool.uniform_fp8
+        )
 
     def __init__(self, model_runner: ModelRunner, **kwargs):
         super().__init__(model_runner, **kwargs)
@@ -151,6 +155,29 @@ class DeepseekV4MegaAttnBackend(DeepseekV4AttnBackend):
         )
         self._packed_query: Optional[torch.Tensor] = None
         self._native_fp8_prefill_logged = False
+        self._native_fp8_decode_logged = False
+        self._validate_native_fp8_cp()
+
+    def _validate_native_fp8_cp(self):
+        if not self.native_fp8 or get_parallel().attn_cp_size <= 1:
+            return
+        from sglang.srt.layers.attention.dsa.utils import is_dsa_prefill_cp_interleave
+        from sglang.srt.layers.attention.dsv4.sparse_prefill_utils import (
+            use_dsv4_q8kv8_sparse_prefill,
+        )
+
+        # The CP tail has an explicit row permutation; the sparse gather
+        # assumes unpermuted interleave rows. Paged BF16 cannot read 512B KV.
+        if (
+            not is_dsa_prefill_cp_interleave()
+            or self.enable_decoder_swa_bounded_replay
+            or self.token_to_kv_pool.request_window is not None
+            or use_dsv4_q8kv8_sparse_prefill(self.dsv4_prefill_backend)
+        ):
+            raise ValueError(
+                "Native FP8 512-byte KV with CP requires interleaved sparse Prefill "
+                "without flashmla_sparse_q8 or SWA bounded replay"
+            )
 
     def packed_query_buffer(
         self, rows: int, padded_heads: int, dtype: torch.dtype
@@ -382,8 +409,9 @@ class DeepseekV4MegaAttnBackend(DeepseekV4AttnBackend):
         forward_batch: Optional[ForwardBatch] = None,
         layer_id: Optional[int] = None,
         compress_ratio: Optional[int] = None,
+        bf16_output: bool = False,
         mxfp4_output: bool = False,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+    ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         from sglang.kernels.ops.attention import flash_mla_interface
 
         native_fp8 = self.native_fp8
@@ -427,9 +455,12 @@ class DeepseekV4MegaAttnBackend(DeepseekV4AttnBackend):
             extra_indices=extra_indices,
             extra_topk_length=extra_topk_lengths,
             use_legacy=not self._swa_interleaved,
+            bf16_output=bf16_output,
             use_fp8_compute=native_fp8,
             sparse_rows=sparse_rows,
         )
+        if bf16_output:
+            return data
         if native_fp8 and not getattr(self, "_native_fp8_decode_logged", False):
             logger.info(
                 "DSV41_NATIVE_FP8_MEGA_DECODE_HIT q=%s kv_row_bytes=%d scale=1",
@@ -440,7 +471,7 @@ class DeepseekV4MegaAttnBackend(DeepseekV4AttnBackend):
         return data, scale
 
     def _can_use_native_fp8_prefill(self, num_heads: int, index_width: int) -> bool:
-        if not self.is_dsv41 or not envs.SGLANG_OPT_DSV41_MEGA_FP8_PREFILL.get():
+        if not self.is_dsv41 or not envs.SGLANG_OPT_DSV41_MEGA_FP8.get():
             return False
         platform = get_platform()
         if (

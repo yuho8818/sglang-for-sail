@@ -7,10 +7,8 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
-from sglang.srt.layers.attention import (
-    deepseek_v4_backend as backend,
-    deepseek_v4_mega_backend as mega_backend,
-)
+from sglang.srt.layers.attention import deepseek_v4_backend as backend
+from sglang.srt.layers.attention import deepseek_v4_mega_backend as mega_backend
 from sglang.srt.layers.attention.dsv4.sparse_prefill_utils import (
     WORKSPACE_DIM,
     CompressedGather,
@@ -52,7 +50,11 @@ def test_native_prefill_workspace_dtype_invalidates_compressed_head():
         sparse_prefill_cache=NS(
             swa_token_ids=token_ids,
             swa_page_size=1,
-            layer_inputs=lambda *_: (token_ids, indices[0], lengths),
+            layer_inputs=lambda *_, layer_id=None, index_sources=frozenset(): (
+                token_ids,
+                indices[0],
+                lengths,
+            ),
         )
     )
     metadata = NS(positions=torch.zeros(1, dtype=torch.int32))
@@ -77,7 +79,7 @@ def test_native_prefill_workspace_dtype_invalidates_compressed_head():
         assert api.flash_mla_mega_prefill.call_args.kwargs["fp8_compute"] is native_fp8
 
     with (
-        mega_backend.envs.SGLANG_OPT_DSV41_MEGA_FP8_PREFILL.override(True),
+        mega_backend.envs.SGLANG_OPT_DSV41_MEGA_FP8.override(True),
         patch.object(
             mega_backend, "get_platform", return_value=NS(is_sail=True, device_sm=89)
         ),
@@ -131,7 +133,7 @@ def test_native_prefill_workspace_dtype_invalidates_compressed_head():
         indices[0] = torch.zeros((1, 2177), dtype=torch.int32)
         check(torch.bfloat16, ["extra", "swa"], native_fp8=False)
         indices[0] = torch.zeros((1, 2), dtype=torch.int32)
-        with mega_backend.envs.SGLANG_OPT_DSV41_MEGA_FP8_PREFILL.override(False):
+        with mega_backend.envs.SGLANG_OPT_DSV41_MEGA_FP8.override(False):
             check(torch.bfloat16, ["swa"], native_fp8=False)
 
 

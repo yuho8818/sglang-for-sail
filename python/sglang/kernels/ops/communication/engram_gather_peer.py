@@ -34,6 +34,7 @@ def _engram_gather_peer_kernel(
     MXFP4: tl.constexpr,
     DECODE_E4M3_BYTES: tl.constexpr,
     ALIGNED_FP8: tl.constexpr,
+    ALIGNED_SCALES: tl.constexpr,
     STATIC_STARTS: tl.constexpr,
 ):
     tok = tl.program_id(0).to(tl.int64)
@@ -60,7 +61,10 @@ def _engram_gather_peer_kernel(
         w_base = tl.load(w_bias_ptr + owner)[:, None]
         ptrs = w_base.to(tl.pointer_type(tl.uint8)) + idx[:, None] * DIM + offs[None, :]
         ptrs = tl.max_contiguous(tl.multiple_of(ptrs, (1, 16)), (1, 16))
-        raw = tl.load(ptrs)
+        if ALIGNED_SCALES:
+            raw = tl.load(ptrs, eviction_policy="evict_first")
+        else:
+            raw = tl.load(ptrs)
         if DECODE_E4M3_BYTES:
             vals = _e4m3fn_to_float(raw)
         else:
@@ -68,7 +72,11 @@ def _engram_gather_peer_kernel(
         scales = tl.load(s_bias_ptr + owner)[:, None].to(tl.pointer_type(tl.uint8))
         sf_cols = tl.arange(0, DIM // BLK)
         sf_ptrs = scales + idx[:, None] * (DIM // BLK) + sf_cols[None, :]
-        exps = tl.load(sf_ptrs).to(tl.int32)
+        if ALIGNED_SCALES:
+            sf_ptrs = tl.max_contiguous(tl.multiple_of(sf_ptrs, (1, 8)), (1, 8))
+            exps = tl.load(sf_ptrs, eviction_policy="evict_first").to(tl.int32)
+        else:
+            exps = tl.load(sf_ptrs).to(tl.int32)
         scale = (exps << 23).to(tl.float32, bitcast=True)
         scale = tl.where(exps == 0, E8M0_ZERO, scale)
         scale = tl.where(exps == 255, float("nan"), scale)
@@ -104,6 +112,7 @@ def engram_gather_peer(
     mxfp4: bool = False,
     *,
     aligned_payload: bool = False,
+    aligned_scales: bool = False,
     static_starts=None,
 ) -> torch.Tensor:
     """Gather ``ids`` ([T, C] int, unit column stride) into ``out`` ([T, C, dim]
@@ -141,6 +150,7 @@ def engram_gather_peer(
             MXFP4=mxfp4,
             DECODE_E4M3_BYTES=is_sail() and get_device_sm() < 89,
             STATIC_STARTS=static_starts,
+            ALIGNED_SCALES=aligned_scales,
             ALIGNED_FP8=(
                 aligned_payload
                 and not mxfp4
@@ -155,130 +165,92 @@ def engram_gather_peer(
 
 
 @triton.jit
+def _load_mxfp8_peer_rows(
+    ids, w_bias, s_bias, cols, starts: tl.constexpr, e8m0_zero: tl.constexpr
+):
+    idx = tl.load(ids + cols).to(tl.int64)
+    owner = tl.zeros([8], dtype=tl.int32)
+    for r in tl.static_range(1, 8):
+        owner += (idx >= starts[r]).to(tl.int32)
+
+    weights = tl.load(w_bias + owner)[:, None].to(tl.pointer_type(tl.uint8))
+    payload = weights + idx[:, None] * 256 + tl.arange(0, 256)[None, :]
+    payload = tl.max_contiguous(tl.multiple_of(payload, (1, 16)), (1, 16))
+    raw = tl.load(payload, eviction_policy="evict_first")
+    values = raw.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+
+    scales = tl.load(s_bias + owner)[:, None].to(tl.pointer_type(tl.uint8))
+    ptrs = scales + idx[:, None] * 8 + tl.arange(0, 8)[None, :]
+    ptrs = tl.max_contiguous(tl.multiple_of(ptrs, (1, 8)), (1, 8))
+    exps = tl.load(ptrs, eviction_policy="evict_first").to(tl.int32)
+    scale = (exps << 23).to(tl.float32, bitcast=True)
+    scale = tl.where(exps == 0, e8m0_zero, scale)
+    scale = tl.where(exps == 255, float("nan"), scale)
+    rows = tl.reshape(tl.reshape(values, (8, 8, 32)) * scale[:, :, None], (8, 256))
+    # Match the BF16 rounding boundary and canonical zero of the unfused lookup.
+    return tl.where(rows == 0.0, 0.0, rows).to(tl.bfloat16).to(tl.float32)
+
+
+@triton.jit
 def _engram_gather_peer_fp8_24x256_kernel(
     ids_ptr,
     ids_stride,
     q_ptr,
-    sf_out_ptr,
-    w_bias_ptr,
-    s_bias_ptr,
-    DIM: tl.constexpr,
-    BLK: tl.constexpr,
+    sf_ptr,
+    w_bias,
+    s_bias,
+    STARTS: tl.constexpr,
     E8M0_ZERO: tl.constexpr,
-    STATIC_STARTS: tl.constexpr,
 ):
     tok = tl.program_id(0).to(tl.int64)
-    offs = tl.arange(0, DIM)
-    sf_cols = tl.arange(0, DIM // BLK)
+    ids = ids_ptr + tok * ids_stride
+    cols = tl.arange(0, 8)
+    x0 = _load_mxfp8_peer_rows(ids, w_bias, s_bias, cols, STARTS, E8M0_ZERO)
+    x1 = _load_mxfp8_peer_rows(ids, w_bias, s_bias, cols + 8, STARTS, E8M0_ZERO)
+    x2 = _load_mxfp8_peer_rows(ids, w_bias, s_bias, cols + 16, STARTS, E8M0_ZERO)
 
-    # Chunk 0: cols 0..7
-    c0 = tl.arange(0, 8)
-    idx0 = tl.load(ids_ptr + tok * ids_stride + c0).to(tl.int64)
-    own0 = tl.zeros([8], dtype=tl.int32)
-    for r in tl.static_range(1, 8):
-        own0 += (idx0 >= STATIC_STARTS[r]).to(tl.int32)
-    wb0 = tl.load(w_bias_ptr + own0)[:, None]
-    p0 = tl.max_contiguous(
-        tl.multiple_of(wb0.to(tl.pointer_type(tl.uint8)) + idx0[:, None] * DIM + offs[None, :], (1, 16)),
-        (1, 16),
-    )
-    r0 = tl.load(p0, eviction_policy="evict_first")
-    v0 = r0.to(tl.float8e4nv, bitcast=True).to(tl.float32)
-    sb0 = tl.load(s_bias_ptr + own0)[:, None].to(tl.pointer_type(tl.uint8))
-    sp0 = tl.max_contiguous(
-        tl.multiple_of(sb0 + idx0[:, None] * (DIM // BLK) + sf_cols[None, :], (1, 8)),
-        (1, 8),
-    )
-    e0 = tl.load(sp0, eviction_policy="evict_first").to(tl.int32)
-    sc0 = tl.where(e0 == 255, float("nan"), tl.where(e0 == 0, E8M0_ZERO, (e0 << 23).to(tl.float32, bitcast=True)))
-    o0 = tl.reshape(tl.reshape(v0, (8, DIM // BLK, BLK)) * sc0[:, :, None], (8, DIM))
-    o0 = tl.where(o0 == 0.0, 0.0, o0).to(tl.bfloat16)
-
-    # Chunk 1: cols 8..15
-    c1 = 8 + tl.arange(0, 8)
-    idx1 = tl.load(ids_ptr + tok * ids_stride + c1).to(tl.int64)
-    own1 = tl.zeros([8], dtype=tl.int32)
-    for r in tl.static_range(1, 8):
-        own1 += (idx1 >= STATIC_STARTS[r]).to(tl.int32)
-    wb1 = tl.load(w_bias_ptr + own1)[:, None]
-    p1 = tl.max_contiguous(
-        tl.multiple_of(wb1.to(tl.pointer_type(tl.uint8)) + idx1[:, None] * DIM + offs[None, :], (1, 16)),
-        (1, 16),
-    )
-    r1 = tl.load(p1, eviction_policy="evict_first")
-    v1 = r1.to(tl.float8e4nv, bitcast=True).to(tl.float32)
-    sb1 = tl.load(s_bias_ptr + own1)[:, None].to(tl.pointer_type(tl.uint8))
-    sp1 = tl.max_contiguous(
-        tl.multiple_of(sb1 + idx1[:, None] * (DIM // BLK) + sf_cols[None, :], (1, 8)),
-        (1, 8),
-    )
-    e1 = tl.load(sp1, eviction_policy="evict_first").to(tl.int32)
-    sc1 = tl.where(e1 == 255, float("nan"), tl.where(e1 == 0, E8M0_ZERO, (e1 << 23).to(tl.float32, bitcast=True)))
-    o1 = tl.reshape(tl.reshape(v1, (8, DIM // BLK, BLK)) * sc1[:, :, None], (8, DIM))
-    o1 = tl.where(o1 == 0.0, 0.0, o1).to(tl.bfloat16)
-
-    # Chunk 2: cols 16..23
-    c2 = 16 + tl.arange(0, 8)
-    idx2 = tl.load(ids_ptr + tok * ids_stride + c2).to(tl.int64)
-    own2 = tl.zeros([8], dtype=tl.int32)
-    for r in tl.static_range(1, 8):
-        own2 += (idx2 >= STATIC_STARTS[r]).to(tl.int32)
-    wb2 = tl.load(w_bias_ptr + own2)[:, None]
-    p2 = tl.max_contiguous(
-        tl.multiple_of(wb2.to(tl.pointer_type(tl.uint8)) + idx2[:, None] * DIM + offs[None, :], (1, 16)),
-        (1, 16),
-    )
-    r2 = tl.load(p2, eviction_policy="evict_first")
-    v2 = r2.to(tl.float8e4nv, bitcast=True).to(tl.float32)
-    sb2 = tl.load(s_bias_ptr + own2)[:, None].to(tl.pointer_type(tl.uint8))
-    sp2 = tl.max_contiguous(
-        tl.multiple_of(sb2 + idx2[:, None] * (DIM // BLK) + sf_cols[None, :], (1, 8)),
-        (1, 8),
-    )
-    e2 = tl.load(sp2, eviction_policy="evict_first").to(tl.int32)
-    sc2 = tl.where(e2 == 255, float("nan"), tl.where(e2 == 0, E8M0_ZERO, (e2 << 23).to(tl.float32, bitcast=True)))
-    o2 = tl.reshape(tl.reshape(v2, (8, DIM // BLK, BLK)) * sc2[:, :, None], (8, DIM))
-    o2 = tl.where(o2 == 0.0, 0.0, o2).to(tl.bfloat16)
-
-    f0, f1, f2 = o0.to(tl.float32), o1.to(tl.float32), o2.to(tl.float32)
+    # WKV consumes one scale across all 24 hash columns, not one per tile.
     amax = tl.maximum(
-        tl.max(tl.abs(f0)), tl.maximum(tl.max(tl.abs(f1)), tl.max(tl.abs(f2)))
+        tl.max(tl.abs(x0)), tl.maximum(tl.max(tl.abs(x1)), tl.max(tl.abs(x2)))
     )
     scale = amax / 448.0
-    inv_scale = tl.where(scale == 0.0, 0.0, 1.0 / scale)
-
-    base_q = q_ptr + tok * (24 * DIM)
-    tl.store(base_q + c0[:, None] * DIM + offs[None, :], tl.clamp(f0 * inv_scale, -448.0, 448.0).to(tl.float8e4nv))
-    tl.store(base_q + c1[:, None] * DIM + offs[None, :], tl.clamp(f1 * inv_scale, -448.0, 448.0).to(tl.float8e4nv))
-    tl.store(base_q + c2[:, None] * DIM + offs[None, :], tl.clamp(f2 * inv_scale, -448.0, 448.0).to(tl.float8e4nv))
-    tl.store(sf_out_ptr + tok, scale)
+    inv = tl.where(scale == 0.0, 0.0, 1.0 / scale)
+    out = q_ptr + tok * 6144 + cols[:, None] * 256 + tl.arange(0, 256)[None, :]
+    tl.store(out, tl.clamp(x0 * inv, -448.0, 448.0).to(tl.float8e4nv))
+    tl.store(out + 2048, tl.clamp(x1 * inv, -448.0, 448.0).to(tl.float8e4nv))
+    tl.store(out + 4096, tl.clamp(x2 * inv, -448.0, 448.0).to(tl.float8e4nv))
+    tl.store(sf_ptr + tok, scale)
 
 
 def engram_gather_peer_fp8(
     ids: torch.Tensor,
     w_bias: torch.Tensor,
     s_bias: torch.Tensor,
-    static_starts,
-    dim: int = 256,
-    block_size: int = 32,
+    starts: tuple[int, ...],
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    m, n_cols = ids.shape
-    assert n_cols == 24 and dim == 256 and block_size == 32
-    q = torch.empty((m, n_cols * dim), dtype=torch.float8_e4m3fn, device=ids.device)
-    sf = torch.empty((m, 1), dtype=torch.float32, device=ids.device)
-    if m == 0:
-        return q, sf
-    _engram_gather_peer_fp8_24x256_kernel[(m,)](
-        ids,
-        ids.stride(0),
-        q,
-        sf,
-        w_bias,
-        s_bias,
-        DIM=dim,
-        BLK=block_size,
-        E8M0_ZERO=_E8M0_ZERO,
-        STATIC_STARTS=static_starts,
-        num_warps=4,
-    )
+    """SAIL SM89: [T, 24] ids into eight aligned MXFP8 shards (256 cols, block 32).
+    The caller certifies 16-byte payload and 8-byte scale alignment at shard setup.
+    Returns [T, 6144] E4M3 and [T, 1] FP32 scales.
+    """
+    assert ids.ndim == 2 and ids.shape[1] == 24 and ids.stride(1) == 1
+    assert ids.dtype in (torch.int32, torch.int64)
+    assert len(starts) == 8 and w_bias.shape == s_bias.shape == (8,)
+    assert w_bias.dtype == s_bias.dtype == torch.int64
+    assert w_bias.is_contiguous() and s_bias.is_contiguous()
+    assert ids.device == w_bias.device == s_bias.device
+    tokens = ids.shape[0]
+    q = torch.empty((tokens, 6144), dtype=torch.float8_e4m3fn, device=ids.device)
+    sf = torch.empty((tokens, 1), dtype=torch.float32, device=ids.device)
+    if tokens:
+        _engram_gather_peer_fp8_24x256_kernel[(tokens,)](
+            ids,
+            ids.stride(0),
+            q,
+            sf,
+            w_bias,
+            s_bias,
+            starts,
+            _E8M0_ZERO,
+            num_warps=4,
+        )
     return q, sf

@@ -26,6 +26,15 @@ _SM12X = frozenset({CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 9))})
 _SM10X = frozenset({CapabilityRequirement.cuda(min_sm=(10, 0), max_sm=(10, 9))})
 _KDA_PACKAGE = "sglang.kernels.kda_kernels"
 
+register_kernel(
+    KernelSpec(
+        op="gemm.ppu_dsv41_output_projection",
+        backend=KernelBackend.KDA,
+        target=f"{_KDA_PACKAGE}.ppu_dsv41_output_projection:project",
+        capabilities=CUDA_ONLY,  # PPU-only; guarded by the runtime adapter.
+    )
+)
+
 for _name, _backend in (
     ("linear_bf16_quack", KernelBackend.CUTE_DSL),
     ("linear_bf16_cublaslt", KernelBackend.FLASHINFER),
@@ -411,6 +420,15 @@ register_kernel(
         backend=KernelBackend.TRITON,
         target="sglang.kernels.ops.gemm.dsv4_wo_a:wo_a_bf16_small_batch_mxfp8",
         capabilities=CUDA_ONLY,
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="gemm.wo_a_bf16_bmm_bf16_sail",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.gemm.dsv4_wo_a:wo_a_bf16_bmm_bf16_sail",
+        # BF16 tensor-core tl.dot requires SM80+.
+        capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(8, 0))}),
     )
 )
 register_kernel(

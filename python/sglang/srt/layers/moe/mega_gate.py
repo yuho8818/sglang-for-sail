@@ -275,8 +275,25 @@ def _gate_row_masks(
     return valid, image
 
 
+def _packed_gate_overlap(moe, forward_batch, rows: int) -> bool:
+    # Both DSpark stages use TARGET_VERIFY. Row count alone also matches Prefill.
+    if (
+        forward_batch is None
+        or not forward_batch.forward_mode.is_target_verify()
+        or forward_batch.spec_algorithm is None
+        or not forward_batch.spec_algorithm.is_dspark()
+        or moe.is_hash
+    ):
+        return False
+    target = (64, 192) if moe.topk.is_draft else (32, 128)
+    if (forward_batch.batch_size, rows) != target:
+        return False
+    shared = getattr(moe, "shared_experts", None)
+    return getattr(getattr(shared, "gate_up_proj", None), "_ppu_b64", None) is not None
+
+
 def run_mega_gate(
-    moe, hidden_states, input_ids, buf=None, forward_batch=None
+    moe, hidden_states, input_ids, buf=None, forward_batch=None, *, shared_overlap=False
 ) -> Optional[MegaGateRouting]:
     bound, dispatch_info = moe.topk.routing_inputs()
     random_routing = _use_benchmark_random_routing(moe, forward_batch)
@@ -367,6 +384,11 @@ def run_mega_gate(
         to_physical_map=to_physical_map,
         logical_count=logical_count,
         force_random=valid if random_routing else None,
+        low_smem_tile=(
+            _is_sail
+            and shared_overlap
+            and _packed_gate_overlap(moe, forward_batch, num_tokens)
+        ),
         out=(
             (buf.topk_idx[:num_tokens], buf.topk_weights[:num_tokens])
             if in_buffer

@@ -65,7 +65,7 @@ class TestEngramWKV(CustomTestCase):
 
     @torch.inference_mode()
     def test_markov_midrange_replay_and_fallback(self):
-        import deep_gemm
+        from sglang.srt.models import deepseek_v4_dspark as dspark
         from sglang.srt.models.deepseek_v4_dspark import DSparkV4MarkovHead
 
         with torch.device("cuda"):
@@ -75,7 +75,8 @@ class TestEngramWKV(CustomTestCase):
         head = SimpleNamespace(
             _tp_shard=SimpleNamespace(org_vocab_start=0, org_vocab_end=w.shape[0]),
             _opt_markov_w2_bf16=True,
-            _ppu_bf16_markov_w2=True,
+            _opt_markov_w2_deepgemm=True,
+            _markov_w2_warmup=lambda: (16, 32, 63, 64, 128),
             get_prev_embeddings=lambda t: x[: t.shape[0]],
             markov_w2=SimpleNamespace(weight=w),
         )
@@ -88,21 +89,28 @@ class TestEngramWKV(CustomTestCase):
             return y
 
         with patch.object(
-            deep_gemm, "bf16_gemm_nt", wraps=deep_gemm.bf16_gemm_nt
-        ) as op:
+            dspark, "sail_deepgemm_bf16_linear", wraps=dspark.sail_deepgemm_bf16_linear
+        ) as project:
             for rows in (64, 128, 16, 32, 63):
-                torch.testing.assert_close(run(rows), F.linear(x[:rows], w))
-            self.assertEqual(op.call_count, 2)
-            head._ppu_bf16_markov_w2 = False
-            run(64)
-            self.assertEqual(op.call_count, 2)
-        head._ppu_bf16_markov_w2 = True
+                project.reset_mock()
+                torch.testing.assert_close(
+                    run(rows), F.linear(x[:rows], w), rtol=0.02, atol=0.02
+                )
+                project.assert_called_once()
+                self.assertEqual(
+                    project.call_args.kwargs["warmup_m_list"], head._markov_w2_warmup()
+                )
+            head._opt_markov_w2_deepgemm = False
+            project.reset_mock()
+            torch.testing.assert_close(run(64), F.linear(x[:64], w))
+            project.assert_not_called()
+        head._opt_markov_w2_deepgemm = True
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             y = run(64)
         x.normal_()
         graph.replay()
-        torch.testing.assert_close(y, F.linear(x[:64], w))
+        torch.testing.assert_close(y, F.linear(x[:64], w), rtol=0.02, atol=0.02)
 
     @torch.inference_mode()
     def test_large_wkv(self):
@@ -126,75 +134,11 @@ class TestEngramWKV(CustomTestCase):
                     y, F.linear(x[:rows], layer.weight), rtol=0.02, atol=0.02
                 )
             self.assertEqual(op.call_count, 3)
-            layer(x[:513])
-            layer(x[:-1])
-            self.assertEqual(op.call_count, 3)
-
-    @torch.inference_mode()
-    def test_large_lm_heads(self):
-        import deep_gemm
-        from sglang.kernels.ops.gemm.ppu_bf16_projection import try_large_lm_head
-        from sglang.srt.environ import envs
-        from sglang.srt.layers.logits_processor import LogitsProcessor
-        from sglang.srt.models import dspark
-
-        with torch.device("cuda"):
-            w = torch.randn(129280, 5120, dtype=torch.bfloat16)
-            x = torch.randn(1024, 5120, dtype=torch.bfloat16)
-            buf = torch.empty((1024, 129280), dtype=torch.float32)
-        head = SimpleNamespace(weight=w, quant_method=None)
-        proc = SimpleNamespace(
-            use_fp32_lm_head=True,
-            use_fp32_lm_head_output=False,
-            rl_on_policy_target=None,
-        )
-        spec = SimpleNamespace(speculative_dspark_lm_head_dtype=None)
-        with (
-            patch.object(dspark, "get_spec", return_value=spec),
-            envs.SGLANG_OPT_PPU_DSV41_LARGE_BF16_LM_HEAD.override(True),
-            patch.object(deep_gemm, "bf16_gemm_nt", wraps=deep_gemm.bf16_gemm_nt) as op,
-        ):
-
-            def run():
-                self.assertIs(
-                    LogitsProcessor._compute_lm_head(proc, x, head, out=buf), buf
+            for rows in (513, 1023):
+                y, _ = layer(x[:rows])
+                torch.testing.assert_close(
+                    y, F.linear(x[:rows], layer.weight), rtol=0.02, atol=0.02
                 )
-                return dspark.project_through_lm_head(x[:768], head)
-
-            run()
-            self.assertEqual(op.call_count, 2)
-            target = LogitsProcessor._compute_lm_head(
-                proc, x[:320], head, out=buf[:320]
-            )
-            draft = dspark.project_through_lm_head(x[:240], head)
-            self.assertEqual(op.call_count, 4)
-            torch.testing.assert_close(
-                target,
-                torch.mm(x[:320], w.T, out_dtype=torch.float32),
-                rtol=1e-4,
-                atol=1e-3,
-            )
-            torch.testing.assert_close(
-                draft, F.linear(x[:240], w), rtol=0.02, atol=0.02
-            )
-            for rows in (513, 767):
-                self.assertIsNone(try_large_lm_head(x[:rows], w, torch.bfloat16))
-            self.assertIsNone(try_large_lm_head(x, w, torch.float32, out=buf[:, ::2]))
-            self.assertIsNone(try_large_lm_head(x[:0], w, torch.float32))
-            with envs.SGLANG_OPT_PPU_DSV41_LARGE_BF16_LM_HEAD.override(False):
-                run()
-            self.assertEqual(op.call_count, 4)
-            g = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(g):
-                draft = run()
-            x.normal_()
-            g.replay()
-            torch.testing.assert_close(
-                buf, torch.mm(x, w.T, out_dtype=torch.float32), rtol=1e-4, atol=1e-3
-            )
-            torch.testing.assert_close(
-                draft, F.linear(x[:768], w), rtol=0.02, atol=0.02
-            )
 
     @torch.inference_mode()
     def test_graph_and_fallback(self):
@@ -234,6 +178,30 @@ class TestEngramWKV(CustomTestCase):
 
 
 class TestEngramWKVControls(CustomTestCase):
+    def test_ordinary_wkv_respects_hooks_and_profiler(self):
+        layer = _PPUEngramWKV(8, 16, bias=False, params_dtype=torch.bfloat16)
+        x = torch.zeros((2, 8), dtype=torch.bfloat16)
+        fast = torch.ones((2, 16), dtype=torch.bfloat16)
+        dense = torch.zeros_like(fast)
+        with (
+            patch.object(
+                engram_module, "try_ppu_engram_wkv_bf16", return_value=fast
+            ) as project,
+            patch.object(
+                engram_module.ReplicatedLinear, "forward", return_value=(dense, None)
+            ),
+        ):
+            self.assertIs(layer(x)[0], fast)
+            project.assert_called_once_with(layer, x)
+            project.reset_mock()
+            hook = Mock(return_value=None)
+            with layer.register_forward_pre_hook(hook):
+                self.assertIs(layer(x)[0], dense)
+            hook.assert_called_once()
+            with patch.object(torch.autograd, "_profiler_enabled", return_value=True):
+                self.assertIs(layer(x)[0], dense)
+            project.assert_not_called()
+
     def test_second_engram_lookahead_buckets(self):
         from sglang.srt.models.deepseek_v4 import _can_lookahead_second_engram
 

@@ -29,7 +29,9 @@ import msgspec
 import torch
 import torch.nn.functional as F
 
+from sglang.kernels.fused_op import get_fused_op_backend
 from sglang.kernels.ops.layernorm.mhc_mega import (
+    can_fuse_mega_mhc_shared_expert,
     can_use_mega_mhc_decode,
     can_use_mega_mhc_prefill,
     can_use_mega_mhc_token_fp8,
@@ -50,7 +52,6 @@ from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.graph_utils import padded_extend_real_tokens
 from sglang.srt.layers.layernorm import RMSNorm
-from sglang.srt.layers.moe.mega_moe import MhcExpertPair
 from sglang.srt.layers.quantization.mxfp8_input import (
     Mxfp8SwizzledInput,
     deepgemm_mxfp8_linear_input,
@@ -675,9 +676,17 @@ def _combine(
         and (0 < x.shape[0] <= 96 or 4096 <= x.shape[0] <= 65536)
         and not is_batch_invariant_mode_enabled()
     )
+    sail_fused = (
+        get_platform().is_sail
+        and get_platform().device_sm >= 89
+        and not quantize
+        and x.shape[0] > 0
+        and not is_batch_invariant_mode_enabled()
+        and get_fused_op_backend() is None
+    )
     if (
         x.is_cuda
-        and (get_platform().is_blackwell or hopper_fused)
+        and (get_platform().is_blackwell or hopper_fused or sail_fused)
         and x.dtype == torch.bfloat16
         and apply_pre.stride(1) == 1
         and cfg.mult == 4
@@ -787,6 +796,28 @@ def post(
         ).type_as(x)
 
     return post_torch_impl(x, residual, post_mix, comb)
+
+
+def post_uses_sum_first_torch(cfg: HcConfig, x: torch.Tensor) -> bool:
+    """Whether post() would fall through to the pure-torch implementation that
+    sums the residual streams before adding post*x. The SAIL fused post+gate
+    kernel adds post*x first, so it is only a drop-in replacement when the
+    regular post does not use this sum-first order; mirrors post()'s dispatch."""
+    if x.shape[0] == 0 or _is_npu or _is_xpu or _is_hip:
+        return False
+    if (
+        get_platform().is_blackwell
+        and cfg.pre_from_prev
+        and cfg.mult == 4
+        and cfg.hidden == 5120
+        and x.shape[0] <= 384
+    ):
+        return False
+    if envs.SGLANG_OPT_USE_FLASHINFER_MHC.get():
+        return False
+    if envs.SGLANG_OPT_USE_TILELANG_MHC_POST.get():
+        return False
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -913,20 +944,18 @@ def _can_use_decode_post_combine(cfg: HcConfig, rows: int) -> bool:
 
 def _post_fusion(
     hc: HcSubLayer,
-    y: Union[torch.Tensor, MhcExpertPair],
+    y: torch.Tensor,
     residual: torch.Tensor,
     coefficients: HcTriplet,
     next: Optional[HcNextBoundary],
     forward_batch: Optional[ForwardBatch] = None,
+    shared: Optional[torch.Tensor] = None,
 ) -> HcState:
     """Step 4 without a collective: the wide-tile kernel folds the next combine +
     norm in where it serves this seam, otherwise the pure post runs and the next
     combine computes itself."""
     cfg = hc.cfg
     pre, post_mix, comb = coefficients
-    shared = None
-    if isinstance(y, MhcExpertPair):
-        y, shared = y
     if (
         next is not None
         and next.norm_fusable
@@ -952,9 +981,6 @@ def _post_fusion(
         allow_optional_fusion = not (
             cfg.cp_prefill or next_hc.cfg.cp_prefill
         ) or _mega_mhc_cp_prefill_batch(forward_batch)
-        if not allow_optional_fusion and shared is not None:
-            y.add_(shared)
-            shared = None
         has_token_fp8 = allow_optional_fusion and mega_mhc_capabilities()[0]
         if (
             allow_optional_fusion
@@ -1008,6 +1034,15 @@ def _post_fusion(
             routed_mxfp4 = next.ppu_routed_mxfp4_target(rows, device)
             if routed_mxfp4 is not None:
                 _, y_fp4, y_fp4_sf = routed_mxfp4
+        if shared is not None and not can_fuse_mega_mhc_shared_expert(
+            y, shared, next_hc.cfg.sinkhorn_iters
+        ):
+            # The shared contract failed (e.g. iters != 20 or misaligned): add it
+            # here so the MegaMHC boundary fusion still hits instead of demoting
+            # the whole seam to the plain mHC post. Non-inplace so the producer's
+            # routed rows stay untouched for a possible consume=False re-read.
+            y = y + shared
+            shared = None
         result = try_mhc_mega_boundary(
             y,
             residual,
@@ -1059,7 +1094,11 @@ def _post_fusion(
                 )
             return HcState(updated, pre, HcNormed(normalized), stats)
     if shared is not None:
-        y.add_(shared)
+        # No MegaMHC seam took the shared add (closed seam, declined, or a
+        # non-mega post branch below); apply the explicit BF16 add exactly once.
+        # Non-inplace so a consume=False read leaves the pending routed rows
+        # unmodified and a later consume=True read adds shared only once.
+        y = y + shared
     if (
         next is not None
         and next.norm_fusable
@@ -1157,7 +1196,7 @@ def run_attn_post(
 
 def run_moe_post(
     hc: HcSubLayer,
-    out: Union[torch.Tensor, MoEOutput, MhcExpertPair],
+    out: Union[torch.Tensor, MoEOutput],
     residual: torch.Tensor,
     *,
     stats_stream: Optional[torch.cuda.Stream],
@@ -1165,6 +1204,7 @@ def run_moe_post(
     world_size: int,
     precomputed: Optional[HcTriplet] = None,
     forward_batch: Optional[ForwardBatch] = None,
+    shared: Optional[torch.Tensor] = None,
 ) -> HcState:
     """The MoE post. A deferred finalize the push plane can carry rides the
     collective kernel (finalize + shared add + all-reduce, quantizing ``next``'s
@@ -1240,4 +1280,4 @@ def run_moe_post(
     coefficients = _compute_triplet(
         hc, residual, stats_stream, precomputed, forward_batch
     )
-    return _post_fusion(hc, out, residual, coefficients, next, forward_batch)
+    return _post_fusion(hc, out, residual, coefficients, next, forward_batch, shared)
