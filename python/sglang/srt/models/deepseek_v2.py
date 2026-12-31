@@ -366,6 +366,7 @@ class DeepseekV2MLP(nn.Module):
         gateup_pre_quant: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         gate_up_sms: int | None = None,
         down_sms: Optional[int] = None,
+        gate_up_done: Optional[torch.cuda.Event] = None,
     ):
         if self.is_replicated and x.shape[0] == 0:
             return x
@@ -418,6 +419,9 @@ class DeepseekV2MLP(nn.Module):
                 x = (x, None, y)
 
             gate_up, _ = self.gate_up_proj(x)
+
+        if gate_up_done is not None:
+            gate_up_done.record()
 
         # Only Support for PPU fp8 channelwise.
         if (
@@ -1903,6 +1907,7 @@ class DeepseekV2MoE(nn.Module):
         pre_quant_input: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         gate_up_sms: int | None = None,
         down_sms: Optional[int] = None,
+        gate_up_done: Optional[torch.cuda.Event] = None,
     ):
         if (hidden_states.shape[0] > 0) and (self.num_fused_shared_experts == 0):
             if pre_quant_input is None:
@@ -1924,7 +1929,10 @@ class DeepseekV2MoE(nn.Module):
                         pre_quant_input = candidate
             if gate_up_sms is not None:
                 out = self.shared_experts(
-                    hidden_states, gateup_pre_quant=pre_quant_input, gate_up_sms=gate_up_sms
+                    hidden_states,
+                    gateup_pre_quant=pre_quant_input,
+                    gate_up_sms=gate_up_sms,
+                    gate_up_done=gate_up_done,
                 )
                 return out[: hidden_states.shape[0]]
             if pre_quant_input is not None:
@@ -1932,13 +1940,17 @@ class DeepseekV2MoE(nn.Module):
                 # multiple of 4; the padded rows flow through the MLP (all ops
                 # are row-local) and are sliced off here.
                 out = self.shared_experts(
-                    hidden_states, gateup_pre_quant=pre_quant_input, down_sms=down_sms
+                    hidden_states,
+                    gateup_pre_quant=pre_quant_input,
+                    down_sms=down_sms,
+                    gate_up_done=gate_up_done,
                 )
                 return out[: hidden_states.shape[0]]
             return self.shared_experts(
                 hidden_states,
                 gemm_output_zero_allocator=gemm_output_zero_allocator,
                 down_sms=down_sms,
+                gate_up_done=gate_up_done,
             )
         else:
             return None
